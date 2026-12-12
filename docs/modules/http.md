@@ -3,7 +3,7 @@
 - **V6 Surface:** `http` (P1)
 - **Import:** `import wire.http`
 - **Layer:** 1
-- **Allowed runtime imports:** `wire`, `base.context`, `base.errors`, `observe`, `security.capabilities`, `sync`, `tasks.resilience`
+- **Allowed runtime imports:** `wire`, `base.context`, `base.errors`, `observe`, `security.capabilities`, `sync`, `tasks.resilience`, `time`
 - **Error code range:** `130100..130199`
 
 ## Responsibility

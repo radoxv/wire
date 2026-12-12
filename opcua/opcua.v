@@ -165,10 +165,79 @@ pub fn (n &NodeRef) validate() ! {
 	}
 }
 
+fn format_u32_decimal(val u32, mut out [10]u8) int {
+	if val == 0 {
+		out[9] = `0`
+		return 1
+	}
+	mut v := val
+	mut pos := 10
+	for v > 0 {
+		pos--
+		out[pos] = u8(`0` + (v % 10))
+		v /= 10
+	}
+	return 10 - pos
+}
+
 // format_into writes canonical "ns=<idx>;<i|s|g|b>=<id>" into dst without mutating dst on error.
 pub fn (n &NodeRef) format_into(mut dst []u8) !int {
-	_ = dst
-	return errors.new_literal(err_invalid_node, .unsupported, 'not implemented')
+	n.validate()!
+	mut idx_buf := [10]u8{}
+	idx_len := format_u32_decimal(u32(n.namespace_index), mut idx_buf)
+	mut num_buf := [10]u8{}
+	mut val_len := 0
+	mut tag := u8(`i`)
+	match n.kind {
+		.numeric {
+			tag = `i`
+			val_len = format_u32_decimal(n.numeric_id, mut num_buf)
+		}
+		.string_id {
+			tag = `s`
+			val_len = n.string_id.len
+		}
+		.guid {
+			tag = `g`
+			val_len = n.string_id.len
+		}
+		.opaque_id {
+			tag = `b`
+			val_len = n.string_id.len
+		}
+		.unset {
+			return errors.new_literal(err_invalid_node, .invalid_input, 'unset opcua node id kind')
+		}
+	}
+	needed := 3 + idx_len + 1 + 1 + 1 + val_len
+	if dst.len < needed {
+		return errors.new_literal(err_buffer_too_small, .invalid_input, 'destination buffer too small')
+	}
+	mut pos := 0
+	dst[pos] = `n`
+	dst[pos + 1] = `s`
+	dst[pos + 2] = `=`
+	pos += 3
+	idx_start := 10 - idx_len
+	for i in 0 .. idx_len {
+		dst[pos + i] = idx_buf[idx_start + i]
+	}
+	pos += idx_len
+	dst[pos] = `;`
+	dst[pos + 1] = tag
+	dst[pos + 2] = `=`
+	pos += 3
+	if n.kind == .numeric {
+		num_start := 10 - val_len
+		for i in 0 .. val_len {
+			dst[pos + i] = num_buf[num_start + i]
+		}
+	} else {
+		for i in 0 .. val_len {
+			dst[pos + i] = n.string_id[i]
+		}
+	}
+	return needed
 }
 
 // destroy releases owned NodeRef strings idempotently under -gc none.
@@ -177,6 +246,12 @@ pub fn (mut n NodeRef) destroy() {
 		return
 	}
 	n.owned = false
+	unsafe {
+		mut ns := n.namespace_uri
+		mut sid := n.string_id
+		ns.free()
+		sid.free()
+	}
 }
 
 // DataValue preserves OPC UA 32-bit StatusCode, source/server timestamps, payload, and schema version.
@@ -194,12 +269,22 @@ mut:
 
 // new_data_value constructs an owned DataValue cloning payload bytes.
 pub fn new_data_value(status_code u32, source_unix_ns i64, server_unix_ns i64, payload []u8, schema_version schema.SchemaVersion) !DataValue {
-	_ = status_code
-	_ = source_unix_ns
-	_ = server_unix_ns
-	_ = payload
-	_ = schema_version
-	return errors.new_literal(err_invalid_config, .unsupported, 'not implemented')
+	schema_version.validate() or {
+		errors.destroy_error(err)
+		return errors.new_literal(err_invalid_config, .invalid_input, 'invalid opcua data value schema version')
+	}
+	mut cloned := []u8{len: payload.len}
+	for i in 0 .. payload.len {
+		cloned[i] = payload[i]
+	}
+	return DataValue{
+		status_code:    status_code
+		source_unix_ns: source_unix_ns
+		server_unix_ns: server_unix_ns
+		payload:        cloned
+		schema_version: schema_version
+		owned:          true
+	}
 }
 
 // severity returns the OPC UA StatusSeverity derived from status_code.
@@ -218,6 +303,10 @@ pub fn (mut v DataValue) destroy() {
 		return
 	}
 	v.owned = false
+	unsafe {
+		mut p := v.payload
+		p.free()
+	}
 }
 
 // TrustPolicy specifies OPC UA security mode, cryptographic policy, and explicit CertVerificationMode.
@@ -316,8 +405,40 @@ mut:
 // record_notification classifies seq as .in_order, .duplicate_or_stale, or .gap_detected.
 // Handles OPC UA u32 wraparound (0xFFFFFFFF -> 1; 0 is rejected). Duplicates never mutate last_sequence or missed.
 pub fn (mut s Subscription) record_notification(seq u32) !NotificationOrder {
-	_ = seq
-	return errors.new_literal(err_uninitialized, .unsupported, 'not implemented')
+	if !s.initialized {
+		return errors.new_literal(err_uninitialized, .invalid_input, 'uninitialized opcua subscription')
+	}
+	if seq == 0 {
+		return errors.new_literal(err_invalid_sequence, .invalid_input, 'opcua sequence number must not be zero')
+	}
+	if !s.has_seen {
+		s.has_seen = true
+		s.last_sequence = seq
+		return .in_order
+	}
+	expected := if s.last_sequence == u32(0xffffffff) {
+		u32(1)
+	} else {
+		s.last_sequence + 1
+	}
+	if seq == expected {
+		s.last_sequence = seq
+		return .in_order
+	}
+	if seq == s.last_sequence {
+		return .duplicate_or_stale
+	}
+	diff := if seq > s.last_sequence {
+		u64(seq - s.last_sequence)
+	} else {
+		u64(u32(0xffffffff) - s.last_sequence) + u64(seq)
+	}
+	if diff >= u64(0x80000000) {
+		return .duplicate_or_stale
+	}
+	s.missed += diff - 1
+	s.last_sequence = seq
+	return .gap_detected
 }
 
 // missed_count returns cumulative missed notification sequences observed on s.
@@ -408,48 +529,195 @@ mut:
 	initialized bool
 }
 
+fn check_opcua_ctx(ctx &bctx.Context) ! {
+	ctx.check() or {
+		code := errors.code_of(err)
+		errors.destroy_error(err)
+		if code == bctx.err_deadline_exceeded {
+			return errors.new_literal(err_deadline_exceeded, .timeout, 'opcua operation deadline exceeded')
+		}
+		return errors.new_literal(err_canceled, .canceled, 'opcua operation canceled')
+	}
+}
+
+fn clone_endpoint_ref(mut e wire.Endpoint) !wire.Endpoint {
+	return e.clone_owned()
+}
+
 // new_client validates cfg and provider before constructing a disconnected opcua.Client.
 pub fn new_client(cfg ClientConfig, provider OpcuaProviderRef) !Client {
-	_ = cfg
-	_ = provider
-	return errors.new_literal(err_invalid_config, .unsupported, 'not implemented')
+	cfg.validate()!
+	provider.validate()!
+	mut ep := cfg.endpoint
+	cloned_ep := clone_endpoint_ref(mut ep) or {
+		errors.destroy_error(err)
+		return errors.new_literal(err_invalid_config, .invalid_input, 'failed to clone opcua endpoint')
+	}
+	return Client{
+		cfg:         ClientConfig{
+			endpoint:          cloned_ep
+			trust:             cfg.trust
+			reconnect:         cfg.reconnect
+			max_payload_bytes: cfg.max_payload_bytes
+			clock:             cfg.clock
+		}
+		provider:    provider
+		connected:   false
+		mtx:         sync.new_mutex()
+		initialized: true
+	}
 }
 
 // connect opens the OPC UA channel via provider.connect_fn and verifies the live server cert digest against TrustPolicy.
 pub fn (mut c Client) connect(mut ctx bctx.Context) ! {
-	_ = ctx
-	return errors.new_literal(err_uninitialized, .unsupported, 'not implemented')
+	if !c.initialized || c.mtx == unsafe { nil } {
+		return errors.new_literal(err_uninitialized, .invalid_input, 'uninitialized opcua client')
+	}
+	check_opcua_ctx(&ctx)!
+	c.mtx.lock()
+	if c.connected {
+		c.mtx.unlock()
+		return errors.new_literal(err_invalid_config, .conflict, 'opcua client already connected')
+	}
+	provider := c.provider
+	trust := c.cfg.trust
+	ep := c.cfg.endpoint
+	c.mtx.unlock()
+
+	actual_digest := provider.connect_fn(provider.self, mut ctx, &ep, &trust) or {
+		errors.destroy_error(err)
+		return errors.new_literal(err_provider_failed, .unavailable, 'opcua provider connect failed')
+	}
+	trust.verify_server_cert(actual_digest) or {
+		provider.close_fn(provider.self) or { errors.destroy_error(err) }
+		return err
+	}
+
+	c.mtx.lock()
+	if !c.initialized {
+		c.mtx.unlock()
+		provider.close_fn(provider.self) or { errors.destroy_error(err) }
+		return errors.new_literal(err_uninitialized, .invalid_input, 'uninitialized opcua client')
+	}
+	if c.connected {
+		c.mtx.unlock()
+		return errors.new_literal(err_invalid_config, .conflict, 'opcua client already connected')
+	}
+	c.connected = true
+	c.mtx.unlock()
 }
 
 // read validates ctx, connection state, and node before fetching a bounded DataValue from provider.
 pub fn (mut c Client) read(mut ctx bctx.Context, node &NodeRef) !DataValue {
-	_ = ctx
-	_ = node
-	return errors.new_literal(err_uninitialized, .unsupported, 'not implemented')
+	if !c.initialized || c.mtx == unsafe { nil } {
+		return errors.new_literal(err_uninitialized, .invalid_input, 'uninitialized opcua client')
+	}
+	check_opcua_ctx(&ctx)!
+	node.validate()!
+	c.mtx.lock()
+	if !c.connected {
+		c.mtx.unlock()
+		return errors.new_literal(err_not_connected, .closed, 'opcua client is not connected')
+	}
+	provider := c.provider
+	max_payload := c.cfg.max_payload_bytes
+	c.mtx.unlock()
+
+	mut dv := provider.read_fn(provider.self, mut ctx, node, max_payload) or {
+		errors.destroy_error(err)
+		return errors.new_literal(err_provider_failed, .unavailable, 'opcua provider read failed')
+	}
+	if dv.payload.len > max_payload {
+		dv.destroy()
+		return errors.new_literal(err_limit_exceeded, .limit_exceeded, 'opcua data value payload exceeds max_payload_bytes')
+	}
+	return dv
 }
 
 // subscribe validates ctx, connection state, and sub_cfg and opens a sequence-checked Subscription.
 pub fn (mut c Client) subscribe(mut ctx bctx.Context, sub_cfg SubscriptionConfig) !Subscription {
-	_ = ctx
-	_ = sub_cfg
-	return errors.new_literal(err_uninitialized, .unsupported, 'not implemented')
+	if !c.initialized || c.mtx == unsafe { nil } {
+		return errors.new_literal(err_uninitialized, .invalid_input, 'uninitialized opcua client')
+	}
+	check_opcua_ctx(&ctx)!
+	sub_cfg.validate()!
+	c.mtx.lock()
+	if !c.connected {
+		c.mtx.unlock()
+		return errors.new_literal(err_not_connected, .closed, 'opcua client is not connected')
+	}
+	provider := c.provider
+	c.mtx.unlock()
+
+	rev := provider.subscribe_fn(provider.self, mut ctx, sub_cfg) or {
+		errors.destroy_error(err)
+		return errors.new_literal(err_provider_failed, .unavailable, 'opcua provider subscribe failed')
+	}
+	if rev.subscription_id == 0 || rev.revised_publishing_interval_ms == 0
+		|| rev.revised_max_keep_alive_count == 0 || rev.revised_lifetime_count == 0 {
+		return errors.new_literal(err_invalid_config, .invalid_input, 'invalid revised opcua subscription parameters')
+	}
+	return Subscription{
+		subscription_id:                rev.subscription_id
+		revised_publishing_interval_ms: rev.revised_publishing_interval_ms
+		revised_max_keep_alive_count:   rev.revised_max_keep_alive_count
+		revised_lifetime_count:         rev.revised_lifetime_count
+		active:                         true
+		initialized:                    true
+	}
 }
 
 // unsubscribe deletes sub on the OPC UA server and marks sub inactive.
 pub fn (mut c Client) unsubscribe(mut ctx bctx.Context, mut sub Subscription) ! {
-	_ = ctx
-	_ = sub
-	return errors.new_literal(err_uninitialized, .unsupported, 'not implemented')
+	if !c.initialized || !sub.initialized || c.mtx == unsafe { nil } {
+		return errors.new_literal(err_uninitialized, .invalid_input, 'uninitialized opcua client or subscription')
+	}
+	check_opcua_ctx(&ctx)!
+	c.mtx.lock()
+	if !c.connected {
+		c.mtx.unlock()
+		return errors.new_literal(err_not_connected, .closed, 'opcua client is not connected')
+	}
+	provider := c.provider
+	c.mtx.unlock()
+
+	provider.unsubscribe_fn(provider.self, mut ctx, sub.subscription_id) or {
+		errors.destroy_error(err)
+		return errors.new_literal(err_provider_failed, .unavailable, 'opcua provider unsubscribe failed')
+	}
+	sub.active = false
 }
 
 // close terminates the active OPC UA session cleanly.
 pub fn (mut c Client) close() ! {
-	return errors.new_literal(err_uninitialized, .unsupported, 'not implemented')
+	if !c.initialized || c.mtx == unsafe { nil } {
+		return errors.new_literal(err_uninitialized, .invalid_input, 'uninitialized opcua client')
+	}
+	c.mtx.lock()
+	if !c.connected {
+		c.mtx.unlock()
+		return
+	}
+	c.connected = false
+	provider := c.provider
+	c.mtx.unlock()
+
+	provider.close_fn(provider.self) or {
+		errors.destroy_error(err)
+		return errors.new_literal(err_provider_failed, .unavailable, 'opcua provider close failed')
+	}
 }
 
 // is_connected reports whether c currently has a verified active OPC UA session.
 pub fn (mut c Client) is_connected() bool {
-	return c.initialized && c.connected
+	if !c.initialized || c.mtx == unsafe { nil } {
+		return false
+	}
+	c.mtx.lock()
+	defer {
+		c.mtx.unlock()
+	}
+	return c.connected
 }
 
 // destroy releases owned Client state idempotently under -gc none.
@@ -458,4 +726,16 @@ pub fn (mut c Client) destroy() {
 		return
 	}
 	c.initialized = false
+	if c.connected {
+		c.connected = false
+		c.provider.close_fn(c.provider.self) or { errors.destroy_error(err) }
+	}
+	c.cfg.endpoint.destroy()
+	if c.mtx != unsafe { nil } {
+		c.mtx.destroy()
+		unsafe {
+			free(c.mtx)
+		}
+		c.mtx = unsafe { nil }
+	}
 }

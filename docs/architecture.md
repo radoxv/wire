@@ -40,7 +40,7 @@ repositories declared in `v.mod` and verified by `tools/check_imports.py`:
 - `radoxv/inspect`: `inspect` (`Digest`)
 - `radoxv/observe`: `observe` (`ClockRef`, `TraceContext`)
 - `radoxv/security`: `security` (`Principal`), `security.capabilities` (`NetworkEgressCapability`), `security.identity` (`Identity`)
-- Audited `vlib` only: `math`, `sync`
+- Audited `vlib` only: `math`, `sync`, `time`
 
 Forbidden in production: `drift_v`, `log` (`vlib/log`), and all lateral or
 higher-layer repositories (`iot`, `ai`, `app`, `tensor`, `compute`, `query`,

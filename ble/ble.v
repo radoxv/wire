@@ -95,8 +95,60 @@ pub fn uuid_from_u16(short_id u16) !Uuid {
 
 // parse_uuid parses a canonical 4-hex (16-bit) or 36-char hyphenated (128-bit) UUID string.
 pub fn parse_uuid(raw string) !Uuid {
-	_ = raw
-	return errors.new_literal(err_invalid_uuid, .unsupported, 'not implemented')
+	if raw.len == 4 {
+		mut short_id := u16(0)
+		for i := 0; i < 4; i++ {
+			nib := hex_nibble(raw[i]) or {
+				return errors.new_literal(err_invalid_uuid, .invalid_input, 'invalid 16-bit ble uuid hex')
+			}
+			short_id = (short_id << 4) | u16(nib)
+		}
+		return uuid_from_u16(short_id)
+	}
+	if raw.len == 36 {
+		mut hi := u64(0)
+		mut lo := u64(0)
+		mut hex_idx := 0
+		for i := 0; i < 36; i++ {
+			ch := raw[i]
+			if i == 8 || i == 13 || i == 18 || i == 23 {
+				if ch != `-` {
+					return errors.new_literal(err_invalid_uuid, .invalid_input, 'invalid 128-bit ble uuid hyphenation')
+				}
+				continue
+			}
+			nib := hex_nibble(ch) or {
+				return errors.new_literal(err_invalid_uuid, .invalid_input, 'invalid 128-bit ble uuid hex')
+			}
+			if hex_idx < 16 {
+				hi = (hi << 4) | u64(nib)
+			} else {
+				lo = (lo << 4) | u64(nib)
+			}
+			hex_idx++
+		}
+		if hi == 0 && lo == 0 {
+			return errors.new_literal(err_invalid_uuid, .invalid_input, 'zero 128-bit ble uuid rejected')
+		}
+		return Uuid{
+			hi: hi
+			lo: lo
+		}
+	}
+	return errors.new_literal(err_invalid_uuid, .invalid_input, 'invalid ble uuid length')
+}
+
+fn hex_nibble(b u8) !u8 {
+	if b >= `0` && b <= `9` {
+		return b - `0`
+	}
+	if b >= `a` && b <= `f` {
+		return b - `a` + 10
+	}
+	if b >= `A` && b <= `F` {
+		return b - `A` + 10
+	}
+	return error('non-hex')
 }
 
 // is_valid reports true iff u is non-zero.
@@ -111,8 +163,33 @@ pub fn (u Uuid) equal(other Uuid) bool {
 
 // format_hex_into writes canonical lowercase 36-byte hyphenated UUID into dst (error-atomic).
 pub fn (u Uuid) format_hex_into(mut dst []u8) !int {
-	_ = dst
-	return errors.new_literal(err_invalid_uuid, .unsupported, 'not implemented')
+	if !u.is_valid() {
+		return errors.new_literal(err_invalid_uuid, .invalid_input, 'invalid zero ble uuid')
+	}
+	if dst.len < 36 {
+		return errors.new_literal(err_buffer_too_small, .invalid_input, 'destination buffer too small for ble uuid')
+	}
+	hex_chars := '0123456789abcdef'
+	mut pos := 0
+	for nib_idx := 15; nib_idx >= 0; nib_idx-- {
+		dst[pos] = hex_chars[int((u.hi >> (nib_idx * 4)) & 0x0f)]
+		pos++
+		if pos == 8 || pos == 13 {
+			dst[pos] = `-`
+			pos++
+		}
+	}
+	dst[pos] = `-`
+	pos++
+	for nib_idx := 15; nib_idx >= 0; nib_idx-- {
+		dst[pos] = hex_chars[int((u.lo >> (nib_idx * 4)) & 0x0f)]
+		pos++
+		if pos == 23 {
+			dst[pos] = `-`
+			pos++
+		}
+	}
+	return 36
 }
 
 // AdField is one parsed BLE Length-Type-Value advertisement record, always marked untrusted.
@@ -131,15 +208,68 @@ pub fn (mut f AdField) destroy() {
 	if !f.owned {
 		return
 	}
+	unsafe {
+		if f.data.len > 0 || f.data.data != nil {
+			f.data.free()
+		}
+	}
 	f.owned = false
 }
 
 // parse_advertisement_payload parses untrusted BLE LTV AD structures up to max_len (<= 255).
 // Rejects truncated lengths and zero AD types before allocation.
 pub fn parse_advertisement_payload(raw []u8, max_len int) ![]AdField {
-	_ = raw
-	_ = max_len
-	return errors.new_literal(err_malformed_advertisement, .unsupported, 'not implemented')
+	if max_len <= 0 || max_len > max_extended_adv_bytes {
+		return errors.new_literal(err_invalid_config, .invalid_input, 'invalid ble max_len')
+	}
+	if raw.len > max_len {
+		return errors.new_literal(err_malformed_advertisement, .corrupt, 'ble advertisement exceeds max_len')
+	}
+	mut pos := 0
+	mut count := 0
+	for pos < raw.len {
+		rec_len := int(raw[pos])
+		if rec_len == 0 {
+			break
+		}
+		pos++
+		if rec_len > raw.len - pos {
+			return errors.new_literal(err_malformed_advertisement, .corrupt, 'truncated ble advertisement field')
+		}
+		if raw[pos] == 0 {
+			return errors.new_literal(err_malformed_advertisement, .corrupt, 'zero ble advertisement type')
+		}
+		count++
+		pos += rec_len
+	}
+	if count == 0 {
+		return []AdField{}
+	}
+	mut fields := []AdField{len: count}
+	mut out_idx := 0
+	pos = 0
+	for pos < raw.len && out_idx < count {
+		rec_len := int(raw[pos])
+		if rec_len == 0 {
+			break
+		}
+		pos++
+		ad_type := raw[pos]
+		data_len := rec_len - 1
+		mut data := []u8{len: data_len}
+		for j := 0; j < data_len; j++ {
+			data[j] = raw[pos + 1 + j]
+		}
+		fields[out_idx] = AdField{
+			ad_type: ad_type
+			data:    data
+			trusted: false
+			owned:   true
+		}
+		out_idx++
+		pos += rec_len
+	}
+	return fields
 }
 
 // Peripheral describes an observed BLE device without assuming address stability.
@@ -211,6 +341,11 @@ pub fn (s &Service) validate() ! {
 pub fn (mut s Service) destroy() {
 	if !s.owned {
 		return
+	}
+	unsafe {
+		if s.characteristics.len > 0 || s.characteristics.data != nil {
+			s.characteristics.free()
+		}
 	}
 	s.owned = false
 }
@@ -297,45 +432,243 @@ mut:
 	initialized bool
 }
 
+fn check_ble_ctx(ctx &bctx.Context) ! {
+	ctx.check() or {
+		code := errors.code_of(err)
+		errors.destroy_error(err)
+		if code == bctx.err_deadline_exceeded {
+			return errors.new_literal(err_deadline_exceeded, .timeout, 'context deadline exceeded')
+		}
+		if code == bctx.err_canceled {
+			return errors.new_literal(err_canceled, .canceled, 'context canceled')
+		}
+		return errors.new_literal(err_invalid_config, .invalid_input, 'uninitialized context')
+	}
+}
+
+fn map_ble_provider_err(err IError) IError {
+	code := errors.code_of(err)
+	errors.destroy_error(err)
+	if code == err_canceled || code == bctx.err_canceled {
+		return errors.new_literal(err_canceled, .canceled, 'ble operation canceled')
+	}
+	if code == err_deadline_exceeded || code == bctx.err_deadline_exceeded {
+		return errors.new_literal(err_deadline_exceeded, .timeout, 'ble operation deadline exceeded')
+	}
+	if code == err_permission_denied {
+		return errors.new_literal(err_permission_denied, .conflict, 'ble permission denied')
+	}
+	if code == err_property_denied {
+		return errors.new_literal(err_property_denied, .conflict, 'ble property or security denied')
+	}
+	if code == err_limit_exceeded {
+		return errors.new_literal(err_limit_exceeded, .limit_exceeded, 'ble limit exceeded')
+	}
+	if code == err_buffer_too_small {
+		return errors.new_literal(err_buffer_too_small, .invalid_input, 'ble buffer too small')
+	}
+	return errors.new_literal(err_provider_failed, .unavailable, 'ble provider failed')
+}
+
+fn security_rank(s SecurityRequirement) int {
+	return match s {
+		.unset { 0 }
+		.open { 1 }
+		.encrypted { 2 }
+		.authenticated_mitm { 3 }
+	}
+}
+
 // new_adapter validates cfg and provider and queries live OS permission (failing closed unless .granted).
 pub fn new_adapter(cfg AdapterConfig, provider BleProviderRef) !Adapter {
-	_ = cfg
-	_ = provider
-	return errors.new_literal(err_invalid_config, .unsupported, 'not implemented')
+	cfg.validate()!
+	provider.validate()!
+	if provider.permission_fn(provider.self) != .granted {
+		return errors.new_literal(err_permission_denied, .conflict, 'ble os permission denied')
+	}
+	return Adapter{
+		cfg:         cfg
+		provider:    provider
+		mtx:         sync.new_mutex()
+		initialized: true
+	}
 }
 
 // discover checks live OS permission and scans nearby peripherals enforcing filter bounds and freshness.
 pub fn (mut a Adapter) discover(mut ctx bctx.Context, filter ScanFilter) ![]Peripheral {
-	_ = ctx
-	_ = filter
-	return errors.new_literal(err_uninitialized, .unsupported, 'not implemented')
+	if !a.initialized || a.mtx == unsafe { nil } {
+		return errors.new_literal(err_uninitialized, .invalid_input, 'ble adapter not initialized')
+	}
+	check_ble_ctx(&ctx)!
+	filter.validate()!
+	a.mtx.lock()
+	defer {
+		a.mtx.unlock()
+	}
+	if !a.initialized {
+		return errors.new_literal(err_uninitialized, .invalid_input, 'ble adapter not initialized')
+	}
+	if a.provider.permission_fn(a.provider.self) != .granted {
+		return errors.new_literal(err_permission_denied, .conflict, 'ble os permission denied')
+	}
+	raw_list := a.provider.discover_fn(a.provider.self, mut ctx, filter) or {
+		return map_ble_provider_err(err)
+	}
+	defer {
+		unsafe {
+			if raw_list.len > 0 || raw_list.data != nil {
+				raw_list.free()
+			}
+		}
+	}
+	now_ns := a.cfg.clock.now_mono_ns() or {
+		errors.destroy_error(err)
+		return errors.new_literal(err_provider_failed, .unavailable, 'ble clock failed')
+	}
+	mut matched := 0
+	for p in raw_list {
+		if matched >= filter.max_results {
+			break
+		}
+		if !p.is_fresh(now_ns, filter.max_age_ns) {
+			continue
+		}
+		if filter.has_min_rssi && p.rssi_dbm < filter.min_rssi_dbm {
+			continue
+		}
+		matched++
+	}
+	if matched == 0 {
+		return []Peripheral{}
+	}
+	mut out := []Peripheral{len: matched}
+	mut idx := 0
+	for p in raw_list {
+		if idx >= matched {
+			break
+		}
+		if !p.is_fresh(now_ns, filter.max_age_ns) {
+			continue
+		}
+		if filter.has_min_rssi && p.rssi_dbm < filter.min_rssi_dbm {
+			continue
+		}
+		out[idx] = p
+		idx++
+	}
+	return out
 }
 
 // read_characteristic_into checks live permission, prop_read, negotiated link security, and dst.len before reading.
 // Pre-I/O rejections leave dst untouched; provider reads are staged so overflow never mutates dst.
 pub fn (mut a Adapter) read_characteristic_into(mut ctx bctx.Context, handle u64, svc Uuid, chr &Characteristic, mut dst []u8) !int {
-	_ = ctx
-	_ = handle
-	_ = svc
-	_ = chr
-	_ = dst
-	return errors.new_literal(err_uninitialized, .unsupported, 'not implemented')
+	if !a.initialized || a.mtx == unsafe { nil } {
+		return errors.new_literal(err_uninitialized, .invalid_input, 'ble adapter not initialized')
+	}
+	check_ble_ctx(&ctx)!
+	if handle == 0 || !svc.is_valid() || chr == unsafe { nil } {
+		return errors.new_literal(err_invalid_config, .invalid_input, 'invalid ble read arguments')
+	}
+	chr.validate()!
+	if (chr.properties & prop_read) == 0 {
+		return errors.new_literal(err_property_denied, .conflict, 'ble characteristic is not readable')
+	}
+	if dst.len == 0 {
+		return errors.new_literal(err_buffer_too_small, .invalid_input, 'destination buffer is empty')
+	}
+	a.mtx.lock()
+	defer {
+		a.mtx.unlock()
+	}
+	if !a.initialized {
+		return errors.new_literal(err_uninitialized, .invalid_input, 'ble adapter not initialized')
+	}
+	if a.provider.permission_fn(a.provider.self) != .granted {
+		return errors.new_literal(err_permission_denied, .conflict, 'ble os permission denied')
+	}
+	link_sec := a.provider.link_security_fn(a.provider.self, handle) or {
+		return map_ble_provider_err(err)
+	}
+	if security_rank(link_sec) < security_rank(chr.security) {
+		return errors.new_literal(err_property_denied, .conflict, 'ble link security insufficient for read')
+	}
+	cap_limit := if chr.max_value_bytes < a.cfg.max_mtu {
+		chr.max_value_bytes
+	} else {
+		a.cfg.max_mtu
+	}
+	if cap_limit <= 0 {
+		return errors.new_literal(err_limit_exceeded, .limit_exceeded, 'ble read limit is zero')
+	}
+	mut stage := []u8{len: cap_limit}
+	defer {
+		unsafe {
+			stage.free()
+		}
+	}
+	n := a.provider.read_char_fn(a.provider.self, mut ctx, handle, svc, chr.uuid, mut stage) or {
+		return map_ble_provider_err(err)
+	}
+	if n < 0 || n > cap_limit {
+		return errors.new_literal(err_limit_exceeded, .limit_exceeded, 'ble read exceeded characteristic/mtu cap')
+	}
+	if n > dst.len {
+		return errors.new_literal(err_buffer_too_small, .invalid_input, 'destination buffer too small for characteristic value')
+	}
+	for i := 0; i < n; i++ {
+		dst[i] = stage[i]
+	}
+	return n
 }
 
 // write_characteristic checks prop_write/prop_write_no_resp, link security, and MTU before writing value.
 pub fn (mut a Adapter) write_characteristic(mut ctx bctx.Context, handle u64, svc Uuid, chr &Characteristic, value []u8) ! {
-	_ = ctx
-	_ = handle
-	_ = svc
-	_ = chr
-	_ = value
-	return errors.new_literal(err_uninitialized, .unsupported, 'not implemented')
+	if !a.initialized || a.mtx == unsafe { nil } {
+		return errors.new_literal(err_uninitialized, .invalid_input, 'ble adapter not initialized')
+	}
+	check_ble_ctx(&ctx)!
+	if handle == 0 || !svc.is_valid() || chr == unsafe { nil } {
+		return errors.new_literal(err_invalid_config, .invalid_input, 'invalid ble write arguments')
+	}
+	chr.validate()!
+	if (chr.properties & (prop_write | prop_write_no_resp)) == 0 {
+		return errors.new_literal(err_property_denied, .conflict, 'ble characteristic is not writable')
+	}
+	if value.len > chr.max_value_bytes || value.len > a.cfg.max_mtu {
+		return errors.new_literal(err_limit_exceeded, .limit_exceeded, 'ble write value exceeds characteristic/mtu cap')
+	}
+	a.mtx.lock()
+	defer {
+		a.mtx.unlock()
+	}
+	if !a.initialized {
+		return errors.new_literal(err_uninitialized, .invalid_input, 'ble adapter not initialized')
+	}
+	if a.provider.permission_fn(a.provider.self) != .granted {
+		return errors.new_literal(err_permission_denied, .conflict, 'ble os permission denied')
+	}
+	link_sec := a.provider.link_security_fn(a.provider.self, handle) or {
+		return map_ble_provider_err(err)
+	}
+	if security_rank(link_sec) < security_rank(chr.security) {
+		return errors.new_literal(err_property_denied, .conflict, 'ble link security insufficient for write')
+	}
+	a.provider.write_char_fn(a.provider.self, mut ctx, handle, svc, chr.uuid, value) or {
+		return map_ble_provider_err(err)
+	}
 }
 
 // destroy releases owned Adapter state idempotently under -gc none.
 pub fn (mut a Adapter) destroy() {
 	if !a.initialized {
 		return
+	}
+	if a.mtx != unsafe { nil } {
+		a.mtx.destroy()
+		unsafe {
+			free(a.mtx)
+		}
+		a.mtx = unsafe { nil }
 	}
 	a.initialized = false
 }

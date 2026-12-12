@@ -166,13 +166,283 @@ mut:
 	initialized bool
 }
 
+fn clone_str(s string) string {
+	return if s == '' { '' } else { s.clone() }
+}
+
+fn free_str_only(s string) {
+	if s != '' {
+		unsafe { s.free() }
+	}
+}
+
+fn free_str(s string) string {
+	if s != '' {
+		unsafe { s.free() }
+	}
+	return ''
+}
+
+fn clone_bytes(src []u8) []u8 {
+	if src.len == 0 {
+		return []u8{}
+	}
+	mut out := []u8{len: src.len}
+	unsafe {
+		vmemcpy(out.data, src.data, src.len)
+	}
+	return out
+}
+
+fn ascii_to_lower(b u8) u8 {
+	if b >= `A` && b <= `Z` {
+		return b + 32
+	}
+	return b
+}
+
+fn ascii_eq_ci(a string, b string) bool {
+	if a.len != b.len {
+		return false
+	}
+	for i := 0; i < a.len; i++ {
+		if ascii_to_lower(a[i]) != ascii_to_lower(b[i]) {
+			return false
+		}
+	}
+	return true
+}
+
+fn ascii_lower_clone(s string, start int, end int) string {
+	n := end - start
+	if n <= 0 {
+		return ''
+	}
+	mut out := s[start..end]
+	unsafe {
+		for i := 0; i < n; i++ {
+			b := out.str[i]
+			if b >= `A` && b <= `Z` {
+				out.str[i] = b + 32
+			}
+		}
+	}
+	return out
+}
+
+fn is_valid_scheme_char(b u8, first bool) bool {
+	if (b >= `a` && b <= `z`) || (b >= `A` && b <= `Z`) {
+		return true
+	}
+	if first {
+		return false
+	}
+	return (b >= `0` && b <= `9`) || b == `+` || b == `-` || b == `.`
+}
+
+fn default_port_for_scheme(scheme string) u16 {
+	return match scheme {
+		'https', 'grpcs', 'wss' { u16(443) }
+		'http', 'grpc', 'ws' { u16(80) }
+		'mqtts' { u16(8883) }
+		'mqtt' { u16(1883) }
+		'coaps' { u16(5684) }
+		'coap' { u16(5683) }
+		'opc.tcp' { u16(4840) }
+		'opc.tls' { u16(4843) }
+		else { u16(0) }
+	}
+}
+
+fn transport_for_scheme(scheme string) TransportKind {
+	return match scheme {
+		'https', 'mqtts', 'grpcs', 'wss', 'tls', 'opc.tls' { .tls }
+		'coaps', 'dtls' { .dtls }
+		'coap', 'udp' { .udp }
+		'http', 'mqtt', 'grpc', 'ws', 'tcp', 'opc.tcp' { .tcp }
+		else { .tcp }
+	}
+}
+
+fn has_dotdot_segment(s string, start int, end int) bool {
+	mut seg_start := start
+	for i := start; i <= end; i++ {
+		if i == end || s[i] == `/` || s[i] == `?` || s[i] == `#` {
+			seg_len := i - seg_start
+			if seg_len == 2 && s[seg_start] == `.` && s[seg_start + 1] == `.` {
+				return true
+			}
+			if i < end && (s[i] == `?` || s[i] == `#`) {
+				break
+			}
+			seg_start = i + 1
+		}
+	}
+	return false
+}
+
+fn map_ctx_err(err IError) IError {
+	code := errors.code_of(err)
+	errors.destroy_error(err)
+	if code == bctx.err_deadline_exceeded {
+		return errors.new_literal(err_deadline_exceeded, .timeout, 'context deadline exceeded')
+	}
+	return errors.new_literal(err_canceled, .canceled, 'context canceled')
+}
+
 // parse_endpoint parses uri against an explicit allowed_schemes allowlist and max_uri_bytes cap.
 // Rejects userinfo credentials, control bytes, port 0, and disallowed schemes fail-closed.
 pub fn parse_endpoint(uri string, allowed_schemes []string, max_uri_bytes int) !Endpoint {
-	_ = uri
-	_ = allowed_schemes
-	_ = max_uri_bytes
-	return errors.new_literal(err_invalid_uri, .unsupported, 'not implemented')
+	if max_uri_bytes <= 0 || allowed_schemes.len == 0 {
+		return errors.new_literal(err_invalid_config, .invalid_input, 'max_uri_bytes and allowed_schemes must be positive')
+	}
+	if uri == '' {
+		return errors.new_literal(err_invalid_uri, .invalid_input, 'uri must not be empty')
+	}
+	if uri.len > max_uri_bytes {
+		return errors.new_literal(err_limit_exceeded, .limit_exceeded, 'uri exceeds max_uri_bytes')
+	}
+	for i := 0; i < uri.len; i++ {
+		if uri[i] <= 0x20 || uri[i] >= 0x7f {
+			return errors.new_literal(err_invalid_uri, .invalid_input, 'uri contains control, whitespace, or non-ascii byte')
+		}
+	}
+	mut sep := -1
+	for i := 0; uri.len - i > 2; i++ {
+		if uri[i] == `:` && uri[i + 1] == `/` && uri[i + 2] == `/` {
+			sep = i
+			break
+		}
+	}
+	if sep <= 0 {
+		return errors.new_literal(err_invalid_uri, .invalid_input, 'missing uri scheme separator')
+	}
+	for i := 0; i < sep; i++ {
+		if !is_valid_scheme_char(uri[i], i == 0) {
+			return errors.new_literal(err_invalid_uri, .invalid_input, 'invalid character in uri scheme')
+		}
+	}
+	mut scheme := ascii_lower_clone(uri, 0, sep)
+	mut host := ''
+	mut path := ''
+	mut ok := false
+	defer {
+		if !ok {
+			scheme = free_str(scheme)
+			host = free_str(host)
+			path = free_str(path)
+		}
+	}
+	mut scheme_allowed := false
+	for allowed in allowed_schemes {
+		if ascii_eq_ci(scheme, allowed) {
+			scheme_allowed = true
+			break
+		}
+	}
+	if !scheme_allowed {
+		return errors.new_literal(err_unsupported_scheme, .unsupported, 'uri scheme not in allowed_schemes')
+	}
+	rest_start := sep + 3
+	mut auth_end := uri.len
+	for i := rest_start; i < uri.len; i++ {
+		if uri[i] == `/` || uri[i] == `?` || uri[i] == `#` {
+			auth_end = i
+			break
+		}
+	}
+	if auth_end <= rest_start {
+		return errors.new_literal(err_invalid_uri, .invalid_input, 'uri authority must not be empty')
+	}
+	for i := rest_start; i < auth_end; i++ {
+		if uri[i] == `@` {
+			return errors.new_literal(err_invalid_uri, .invalid_input, 'uri userinfo credentials forbidden')
+		}
+	}
+	mut host_start := rest_start
+	mut host_end := auth_end
+	mut port_start := -1
+	if uri[rest_start] == `[` {
+		mut close_br := -1
+		for i := rest_start + 1; i < auth_end; i++ {
+			if uri[i] == `]` {
+				close_br = i
+				break
+			}
+		}
+		if close_br <= rest_start + 1 {
+			return errors.new_literal(err_invalid_uri, .invalid_input, 'invalid ipv6 host in uri')
+		}
+		host_end = close_br + 1
+		if host_end < auth_end {
+			if uri[host_end] != `:` {
+				return errors.new_literal(err_invalid_uri, .invalid_input, 'invalid authority after ipv6 literal')
+			}
+			port_start = host_end + 1
+		}
+	} else {
+		mut colon_idx := -1
+		for i := rest_start; i < auth_end; i++ {
+			if uri[i] == `:` {
+				if colon_idx >= 0 {
+					return errors.new_literal(err_invalid_uri, .invalid_input, 'multiple colons in uri authority')
+				}
+				colon_idx = i
+			}
+		}
+		if colon_idx >= 0 {
+			host_end = colon_idx
+			port_start = colon_idx + 1
+		}
+	}
+	if host_end <= host_start {
+		return errors.new_literal(err_invalid_uri, .invalid_input, 'uri host must not be empty')
+	}
+	mut port := u16(0)
+	if port_start >= 0 {
+		if port_start >= auth_end || auth_end - port_start > 5 {
+			return errors.new_literal(err_invalid_uri, .invalid_input, 'invalid uri port')
+		}
+		mut val := u32(0)
+		for i := port_start; i < auth_end; i++ {
+			b := uri[i]
+			if b < `0` || b > `9` {
+				return errors.new_literal(err_invalid_uri, .invalid_input, 'non-digit in uri port')
+			}
+			val = val * 10 + u32(b - `0`)
+		}
+		if val == 0 || val > 65535 {
+			return errors.new_literal(err_invalid_uri, .invalid_input, 'uri port out of range 1..65535')
+		}
+		port = u16(val)
+	} else {
+		port = default_port_for_scheme(scheme)
+		if port == 0 {
+			return errors.new_literal(err_invalid_uri, .invalid_input, 'uri requires explicit port for scheme')
+		}
+	}
+	if auth_end < uri.len {
+		if uri[auth_end] != `/` {
+			return errors.new_literal(err_invalid_uri, .invalid_input, 'uri path must start with /')
+		}
+		if has_dotdot_segment(uri, auth_end, uri.len) {
+			return errors.new_literal(err_invalid_uri, .invalid_input, 'uri path traversal forbidden')
+		}
+		path = uri[auth_end..uri.len]
+	} else {
+		path = '/'.clone()
+	}
+	host = uri[host_start..host_end]
+	transport := transport_for_scheme(scheme)
+	ok = true
+	return Endpoint{
+		scheme:      scheme
+		host:        host
+		port:        port
+		path:        path
+		transport:   transport
+		initialized: true
+	}
 }
 
 // is_valid reports whether e is an initialized Endpoint.
@@ -201,20 +471,67 @@ pub fn is_secure_scheme_name(raw_scheme string) bool {
 // clone_owned allocates an independent owned copy of e. Caller must call destroy() under -gc none.
 pub fn (e &Endpoint) clone_owned() !Endpoint {
 	e.validate()!
-	return errors.new_literal(err_uninitialized, .unsupported, 'not implemented')
+	return Endpoint{
+		scheme:      clone_str(e.scheme)
+		host:        clone_str(e.host)
+		port:        e.port
+		path:        clone_str(e.path)
+		transport:   e.transport
+		initialized: true
+	}
 }
 
 // format_into writes canonical "scheme://host:portpath" into dst without modifying dst on error.
 pub fn (e &Endpoint) format_into(mut dst []u8) !int {
-	_ = dst
-	return errors.new_literal(err_uninitialized, .unsupported, 'not implemented')
+	e.validate()!
+	mut port_buf := [5]u8{}
+	mut p := e.port
+	mut plen := 0
+	for {
+		port_buf[plen] = u8(`0` + (p % 10))
+		plen++
+		p /= 10
+		if p == 0 {
+			break
+		}
+	}
+	total_len := e.scheme.len + 3 + e.host.len + 1 + plen + e.path.len
+	if dst.len < total_len {
+		return errors.new_literal(err_buffer_too_small, .invalid_input, 'destination buffer too small for endpoint')
+	}
+	mut pos := 0
+	if e.scheme.len > 0 {
+		unsafe { vmemcpy(&dst[pos], e.scheme.str, e.scheme.len) }
+		pos += e.scheme.len
+	}
+	dst[pos] = `:`
+	dst[pos + 1] = `/`
+	dst[pos + 2] = `/`
+	pos += 3
+	if e.host.len > 0 {
+		unsafe { vmemcpy(&dst[pos], e.host.str, e.host.len) }
+		pos += e.host.len
+	}
+	dst[pos] = `:`
+	pos++
+	for i := plen - 1; i >= 0; i-- {
+		dst[pos] = port_buf[i]
+		pos++
+	}
+	if e.path.len > 0 {
+		unsafe { vmemcpy(&dst[pos], e.path.str, e.path.len) }
+		pos += e.path.len
+	}
+	return total_len
 }
 
 // authorize_egress checks live egress authority via security.capabilities.NetworkEgressCapability.
 pub fn (e &Endpoint) authorize_egress(mut reg capabilities.CapabilityRegistry, cap &capabilities.NetworkEgressCapability) ! {
-	_ = reg
-	_ = cap
-	return errors.new_literal(err_egress_denied, .unsupported, 'not implemented')
+	e.validate()!
+	cap.authorize_destination(mut reg, e.scheme, e.host, e.port) or {
+		errors.destroy_error(err)
+		return errors.new_literal(err_egress_denied, .conflict, 'network egress denied for endpoint')
+	}
 }
 
 // destroy releases owned Endpoint strings idempotently under -gc none.
@@ -223,6 +540,10 @@ pub fn (mut e Endpoint) destroy() {
 		return
 	}
 	e.initialized = false
+	free_str_only(e.scheme)
+	free_str_only(e.host)
+	free_str_only(e.path)
+	e = Endpoint{}
 }
 
 // Frame is a bounded wire envelope carrying kind, flags, sequence number, and payload bytes.
@@ -240,11 +561,13 @@ mut:
 // new_frame constructs an owned Frame cloning payload bytes.
 // Safe for external TransportProviderRef implementations under -gc none; caller calls destroy().
 pub fn new_frame(kind u16, flags u16, sequence u64, payload []u8) !Frame {
-	_ = kind
-	_ = flags
-	_ = sequence
-	_ = payload
-	return errors.new_literal(err_invalid_config, .unsupported, 'not implemented')
+	return Frame{
+		kind:     kind
+		flags:    flags
+		sequence: sequence
+		payload:  clone_bytes(payload)
+		owned:    true
+	}
 }
 
 // destroy releases owned payload bytes idempotently under -gc none.
@@ -253,24 +576,101 @@ pub fn (mut f Frame) destroy() {
 		return
 	}
 	f.owned = false
+	if f.payload.cap > 0 {
+		unsafe { f.payload.free() }
+	}
+	f = Frame{}
 }
 
 // encode_wire_frame_into encodes frame with codec framing into dst.
 // Checks limits and dst.len before writing any byte (error-atomic).
 pub fn encode_wire_frame_into(frame Frame, mut dst []u8, checksum codec.ChecksumPolicy, limits FrameLimits) !int {
-	_ = frame
-	_ = dst
-	_ = checksum
-	_ = limits
-	return errors.new_literal(err_invalid_config, .unsupported, 'not implemented')
+	limits.validate()!
+	if checksum == .unset {
+		return errors.new_literal(err_invalid_config, .invalid_input, 'checksum policy must not be unset')
+	}
+	if u64(frame.payload.len) + 12 > limits.max_frame_bytes {
+		return errors.new_literal(err_limit_exceeded, .limit_exceeded, 'wire frame exceeds max_frame_bytes')
+	}
+	inner_len := 12 + frame.payload.len
+	trailer_len := if checksum == .crc32c { codec.frame_checksum_bytes } else { 0 }
+	total_len := codec.frame_header_bytes + inner_len + trailer_len
+	if dst.len < total_len {
+		return errors.new_literal(err_buffer_too_small, .invalid_input, 'destination buffer too small for wire frame')
+	}
+	mut inner := []u8{len: inner_len}
+	defer {
+		if inner.cap > 0 {
+			unsafe { inner.free() }
+		}
+	}
+	inner[0] = u8((frame.kind >> 8) & 0xff)
+	inner[1] = u8(frame.kind & 0xff)
+	inner[2] = u8((frame.flags >> 8) & 0xff)
+	inner[3] = u8(frame.flags & 0xff)
+	for i := 0; i < 8; i++ {
+		inner[4 + i] = u8((frame.sequence >> ((7 - i) * 8)) & 0xff)
+	}
+	if frame.payload.len > 0 {
+		unsafe { vmemcpy(&inner[12], frame.payload.data, frame.payload.len) }
+	}
+	codec_limits := codec.Limits{
+		max_frame_bytes:   limits.max_frame_bytes
+		max_nesting_depth: 1
+		max_elements:      1
+		max_string_bytes:  limits.max_frame_bytes
+	}
+	n := codec.encode_frame_into(mut dst, inner, checksum, codec_limits) or {
+		code := errors.code_of(err)
+		errors.destroy_error(err)
+		if code == codec.err_buffer_too_small {
+			return errors.new_literal(err_buffer_too_small, .invalid_input, 'destination buffer too small for wire frame')
+		}
+		if code == codec.err_limit_exceeded {
+			return errors.new_literal(err_limit_exceeded, .limit_exceeded, 'wire frame exceeds max_frame_bytes')
+		}
+		return errors.new_literal(err_invalid_config, .invalid_input, 'wire frame encoding failed')
+	}
+	return n
 }
 
 // decode_wire_frame verifies limits and checksum before allocating an owned Frame.
 pub fn decode_wire_frame(src []u8, checksum codec.ChecksumPolicy, limits FrameLimits) !(Frame, int) {
-	_ = src
-	_ = checksum
-	_ = limits
-	return errors.new_literal(err_corrupt_frame, .unsupported, 'not implemented')
+	limits.validate()!
+	if checksum == .unset {
+		return errors.new_literal(err_invalid_config, .invalid_input, 'checksum policy must not be unset')
+	}
+	codec_limits := codec.Limits{
+		max_frame_bytes:   limits.max_frame_bytes
+		max_nesting_depth: 1
+		max_elements:      1
+		max_string_bytes:  limits.max_frame_bytes
+	}
+	view, consumed := codec.decode_frame(src, checksum, codec_limits) or {
+		code := errors.code_of(err)
+		errors.destroy_error(err)
+		if code == codec.err_limit_exceeded {
+			return errors.new_literal(err_limit_exceeded, .limit_exceeded, 'wire frame exceeds max_frame_bytes')
+		}
+		return errors.new_literal(err_corrupt_frame, .corrupt, 'corrupt wire frame')
+	}
+	if view.payload.len < 12 {
+		return errors.new_literal(err_corrupt_frame, .corrupt, 'wire frame subheader truncated')
+	}
+	kind := (u16(view.payload[0]) << 8) | u16(view.payload[1])
+	flags := (u16(view.payload[2]) << 8) | u16(view.payload[3])
+	mut seq := u64(0)
+	for i := 0; i < 8; i++ {
+		seq = (seq << 8) | u64(view.payload[4 + i])
+	}
+	payload := clone_bytes(view.payload[12..])
+	return Frame{
+		kind:     kind
+		flags:    flags
+		sequence: seq
+		payload:  payload
+		owned:    true
+	}, consumed
 }
 
 // ConnectFn is the transport provider callback establishing a session.
@@ -348,61 +748,255 @@ mut:
 // connect validates cfg, provider, and ctx before opening a Connection through provider.
 // Fails closed if cfg.tls.mode == .verify_strict and !provider.supports_tls.
 pub fn connect(mut ctx bctx.Context, cfg SessionConfig, provider TransportProviderRef) !Connection {
-	_ = ctx
-	_ = cfg
-	_ = provider
-	return errors.new_literal(err_invalid_config, .unsupported, 'not implemented')
+	cfg.validate()!
+	provider.validate()!
+	ctx.check() or { return map_ctx_err(err) }
+	if cfg.tls.mode == .verify_strict && !provider.supports_tls {
+		return errors.new_literal(err_tls_required, .conflict, 'strict tls policy requires tls-capable transport provider')
+	}
+	mut ep_copy := Endpoint{
+		scheme:      clone_str(cfg.endpoint.scheme)
+		host:        clone_str(cfg.endpoint.host)
+		port:        cfg.endpoint.port
+		path:        clone_str(cfg.endpoint.path)
+		transport:   cfg.endpoint.transport
+		initialized: true
+	}
+	mut ep_box := &Endpoint{
+		scheme:      ep_copy.scheme
+		host:        ep_copy.host
+		port:        ep_copy.port
+		path:        ep_copy.path
+		transport:   ep_copy.transport
+		initialized: ep_copy.initialized
+	}
+	mut tls_box := &TlsPolicy{
+		mode:                cfg.tls.mode
+		min_version:         cfg.tls.min_version
+		verify_hostname:     cfg.tls.verify_hostname
+		require_client_cert: cfg.tls.require_client_cert
+		trust_store_id:      clone_str(cfg.tls.trust_store_id)
+	}
+	provider.connect_fn(provider.self, mut ctx, ep_box, tls_box) or {
+		free_str_only(tls_box.trust_store_id)
+		unsafe {
+			free(ep_box)
+			free(tls_box)
+		}
+		ep_copy.destroy()
+		errors.destroy_error(err)
+		return errors.new_literal(err_provider_failed, .unavailable, 'transport provider connect failed')
+	}
+	tls_copy := *tls_box
+	unsafe {
+		free(ep_box)
+		free(tls_box)
+	}
+	mut mtx := &sync.Mutex{}
+	mtx.init()
+	return Connection{
+		cfg:         SessionConfig{
+			endpoint:  ep_copy
+			tls:       tls_copy
+			limits:    cfg.limits
+			reconnect: cfg.reconnect
+			clock:     cfg.clock
+		}
+		provider:    provider
+		cur_state:   .connected
+		mtx:         mtx
+		initialized: true
+	}
 }
 
 // send validates frame limits and ctx before transmitting frame through the transport provider.
 // Note: local limit/context rejections leave session state unchanged; provider I/O failures are indeterminate.
 pub fn (mut c Connection) send(mut ctx bctx.Context, frame Frame) !int {
-	_ = ctx
-	_ = frame
-	return errors.new_literal(err_uninitialized, .unsupported, 'not implemented')
+	if !c.initialized || c.mtx == unsafe { nil } {
+		return errors.new_literal(err_uninitialized, .invalid_input, 'uninitialized connection')
+	}
+	ctx.check() or { return map_ctx_err(err) }
+	c.mtx.lock()
+	if c.cur_state == .closed {
+		c.mtx.unlock()
+		return errors.new_literal(err_closed, .closed, 'connection is closed')
+	}
+	if c.cur_state != .connected {
+		c.mtx.unlock()
+		return errors.new_literal(err_uninitialized, .invalid_input, 'connection is not connected')
+	}
+	if u64(frame.payload.len) + 12 > c.cfg.limits.max_frame_bytes {
+		c.mtx.unlock()
+		return errors.new_literal(err_limit_exceeded, .limit_exceeded, 'frame exceeds max_frame_bytes')
+	}
+	provider := c.provider
+	c.mtx.unlock()
+	mut frame_box := &Frame{
+		kind:     frame.kind
+		flags:    frame.flags
+		sequence: frame.sequence
+		payload:  frame.payload
+		owned:    frame.owned
+	}
+	defer {
+		unsafe { free(frame_box) }
+	}
+	sent := provider.send_fn(provider.self, mut ctx, frame_box) or {
+		errors.destroy_error(err)
+		return errors.new_literal(err_provider_failed, .unavailable, 'transport provider send failed')
+	}
+	c.mtx.lock()
+	c.sent_count++
+	c.mtx.unlock()
+	return sent
 }
 
 // receive checks ctx and enforces FrameLimits on frames returned by the transport provider.
 pub fn (mut c Connection) receive(mut ctx bctx.Context) !Frame {
-	_ = ctx
-	return errors.new_literal(err_uninitialized, .unsupported, 'not implemented')
+	if !c.initialized || c.mtx == unsafe { nil } {
+		return errors.new_literal(err_uninitialized, .invalid_input, 'uninitialized connection')
+	}
+	ctx.check() or { return map_ctx_err(err) }
+	c.mtx.lock()
+	if c.cur_state == .closed {
+		c.mtx.unlock()
+		return errors.new_literal(err_closed, .closed, 'connection is closed')
+	}
+	if c.cur_state != .connected {
+		c.mtx.unlock()
+		return errors.new_literal(err_uninitialized, .invalid_input, 'connection is not connected')
+	}
+	provider := c.provider
+	limits := c.cfg.limits
+	c.mtx.unlock()
+	mut frame := provider.recv_fn(provider.self, mut ctx, limits) or {
+		errors.destroy_error(err)
+		return errors.new_literal(err_provider_failed, .unavailable, 'transport provider receive failed')
+	}
+	if u64(frame.payload.len) + 12 > limits.max_frame_bytes {
+		frame.destroy()
+		return errors.new_literal(err_limit_exceeded, .limit_exceeded, 'received frame exceeds max_frame_bytes')
+	}
+	c.mtx.lock()
+	c.recv_count++
+	c.mtx.unlock()
+	return frame
 }
 
 // reconnect re-establishes a disconnected/failed session under ReconnectPolicy through provider.
 pub fn (mut c Connection) reconnect(mut ctx bctx.Context) ! {
-	_ = ctx
-	return errors.new_literal(err_reconnect_forbidden, .unsupported, 'not implemented')
+	if !c.initialized || c.mtx == unsafe { nil } {
+		return errors.new_literal(err_uninitialized, .invalid_input, 'uninitialized connection')
+	}
+	ctx.check() or { return map_ctx_err(err) }
+	c.mtx.lock()
+	if c.cur_state == .closed {
+		c.mtx.unlock()
+		return errors.new_literal(err_closed, .closed, 'connection is closed')
+	}
+	if c.cfg.reconnect.mode != .backoff {
+		c.mtx.unlock()
+		return errors.new_literal(err_reconnect_forbidden, .conflict, 'reconnect forbidden under ReconnectMode.never')
+	}
+	if c.cur_state != .disconnected {
+		c.mtx.unlock()
+		return errors.new_literal(err_invalid_config, .invalid_input, 'connection must be disconnected to reconnect')
+	}
+	c.cur_state = .reconnecting
+	provider := c.provider
+	ep := &c.cfg.endpoint
+	tls := &c.cfg.tls
+	c.mtx.unlock()
+	provider.connect_fn(provider.self, mut ctx, ep, tls) or {
+		c.mtx.lock()
+		if c.cur_state == .reconnecting {
+			c.cur_state = .disconnected
+		}
+		c.mtx.unlock()
+		errors.destroy_error(err)
+		return errors.new_literal(err_provider_failed, .unavailable, 'transport provider reconnect failed')
+	}
+	c.mtx.lock()
+	if c.cur_state == .closed {
+		c.mtx.unlock()
+		provider.close_fn(provider.self) or { errors.destroy_error(err) }
+		return errors.new_literal(err_closed, .closed, 'connection is closed')
+	}
+	if c.cur_state == .reconnecting {
+		c.cur_state = .connected
+	}
+	c.mtx.unlock()
 }
 
 // next_reconnect_delay_ns computes deterministic reconnect backoff via tasks.resilience.
 // Fails closed with err_reconnect_forbidden when ReconnectMode is .never.
 pub fn (mut c Connection) next_reconnect_delay_ns(attempt int, rng_state u64) !(u64, u64) {
-	_ = attempt
-	_ = rng_state
-	return errors.new_literal(err_reconnect_forbidden, .unsupported, 'not implemented')
+	if !c.initialized || c.mtx == unsafe { nil } {
+		return errors.new_literal(err_uninitialized, .invalid_input, 'uninitialized connection')
+	}
+	c.mtx.lock()
+	mode := c.cfg.reconnect.mode
+	retry := c.cfg.reconnect.retry
+	c.mtx.unlock()
+	if mode != .backoff {
+		return errors.new_literal(err_reconnect_forbidden, .conflict, 'reconnect forbidden under ReconnectMode.never')
+	}
+	return resilience.compute_backoff_ns(retry, attempt, rng_state) or {
+		errors.destroy_error(err)
+		return errors.new_literal(err_invalid_config, .invalid_input, 'invalid reconnect attempt or policy')
+	}
 }
 
 // state returns the current SessionState of c under lock.
 pub fn (mut c Connection) state() SessionState {
-	if !c.initialized {
+	if !c.initialized || c.mtx == unsafe { nil } {
 		return .unset
 	}
-	return c.cur_state
+	c.mtx.lock()
+	st := c.cur_state
+	c.mtx.unlock()
+	return st
 }
 
 // frames_sent returns the total frames successfully sent on c under lock.
 pub fn (mut c Connection) frames_sent() u64 {
-	return c.sent_count
+	if !c.initialized || c.mtx == unsafe { nil } {
+		return 0
+	}
+	c.mtx.lock()
+	cnt := c.sent_count
+	c.mtx.unlock()
+	return cnt
 }
 
 // frames_received returns the total frames successfully received on c under lock.
 pub fn (mut c Connection) frames_received() u64 {
-	return c.recv_count
+	if !c.initialized || c.mtx == unsafe { nil } {
+		return 0
+	}
+	c.mtx.lock()
+	cnt := c.recv_count
+	c.mtx.unlock()
+	return cnt
 }
 
 // close transitions c to .closed and invokes provider.close_fn once.
 pub fn (mut c Connection) close() ! {
-	return errors.new_literal(err_uninitialized, .unsupported, 'not implemented')
+	if !c.initialized || c.mtx == unsafe { nil } {
+		return errors.new_literal(err_uninitialized, .invalid_input, 'uninitialized connection')
+	}
+	c.mtx.lock()
+	if c.cur_state == .closed {
+		c.mtx.unlock()
+		return
+	}
+	c.cur_state = .closed
+	provider := c.provider
+	c.mtx.unlock()
+	provider.close_fn(provider.self) or {
+		errors.destroy_error(err)
+		return errors.new_literal(err_provider_failed, .unavailable, 'transport provider close failed')
+	}
 }
 
 // destroy releases owned Connection state and mutex idempotently under -gc none.
@@ -411,4 +1005,12 @@ pub fn (mut c Connection) destroy() {
 		return
 	}
 	c.initialized = false
+	c.cfg.endpoint.destroy()
+	free_str_only(c.cfg.tls.trust_store_id)
+	if c.mtx != unsafe { nil } {
+		c.mtx.destroy()
+		unsafe { free(c.mtx) }
+		c.mtx = unsafe { nil }
+	}
+	c = Connection{}
 }

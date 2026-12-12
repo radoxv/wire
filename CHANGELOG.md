@@ -4,8 +4,12 @@ All notable changes to `radoxv/wire` are documented in this file.
 
 ## [Unreleased]
 
-- Initial `0.1.0` specification and interface baseline covering all 16 V6 `wire`
-  surfaces across 16 strictly acyclic modules (`130000..131599`):
+- No unreleased changes since `0.1.0`.
+
+## 0.1.0
+
+- Complete Phase-05 implementation and verification across all 16 V6 `wire`
+  surfaces (`130000..131599`) with dual GC / `-gc none` support:
   - Root module `wire` (`net.protocols`, `130000..130099`): strict RFC 3986 subset
     `Endpoint` parsing/formatting/cloning and `security.capabilities` egress
     authorization, fail-closed `TlsPolicy` and `ReconnectPolicy` (reusing

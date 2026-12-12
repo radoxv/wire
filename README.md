@@ -101,7 +101,7 @@ import wire.modbus
 import wire.mqtt
 import wire.timesync
 
-fn run() ! {
+fn check_framing() ! {
 	schemes := ['https', 'mqtts']
 	defer {
 		unsafe { (&array(&schemes)).free() }
@@ -135,7 +135,10 @@ fn run() ! {
 		decoded.destroy()
 	}
 	assert decoded.sequence == 42
+	_ = codec.ChecksumPolicy.crc32c
+}
 
+fn check_protocols() ! {
 	assert mqtt.topic_matches('sensors/+/temp', 'sensors/bay1/temp')!
 	assert !mqtt.topic_matches('#', '\$SYS/broker/load')!
 
@@ -168,7 +171,9 @@ fn run() ! {
 		max_samples:   16
 	}
 	assert dds.is_rxo_compatible(offered, requested)!
+}
 
+fn check_timesync() ! {
 	sample := timesync.TimeSample{
 		protocol:           .ntp_v4
 		domain:             .wall_utc
@@ -183,7 +188,12 @@ fn run() ! {
 	}
 	off := timesync.compute_offset(&sample)!
 	assert off.offset_ns == 0 && off.rtt_ns == 10_000_000
-	_ = codec.ChecksumPolicy.crc32c
+}
+
+fn run() ! {
+	check_framing()!
+	check_protocols()!
+	check_timesync()!
 }
 
 fn main() {
@@ -226,8 +236,8 @@ Run the bundled end-to-end example with
 ## Verification & Development
 
 All behavioural contracts live under `.drift/contracts/` (16 contracts / 144 cases
-specified; gated via `make drift-check` and `make drift-gate` once implemented
-and owner-approved). Run the full local pre-flight with:
+verified via `make drift-check` and `make drift-gate`). Run the full local
+pre-flight with:
 
 ```sh
 V_C_ERROR_BUG_REPORT_DISABLED=1 make check

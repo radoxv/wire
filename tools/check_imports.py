@@ -56,6 +56,7 @@ ALLOWED_RUNTIME_IMPORTS = {
         'security.capabilities',
         'sync',
         'tasks.resilience',
+        'time',
     },
     'wire.rpc': {
         'wire',

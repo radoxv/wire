@@ -68,13 +68,20 @@ mut:
 
 // new_dataset_ref constructs a validated opaque DatasetRef without raw key material.
 pub fn new_dataset_ref(dataset_id string, channel u8, pan_id u16, network_name string, active_timestamp u64, key_digest inspect.Digest) !DatasetRef {
-	_ = dataset_id
-	_ = channel
-	_ = pan_id
-	_ = network_name
-	_ = active_timestamp
-	_ = key_digest
-	return errors.new_literal(err_invalid_dataset, .unsupported, 'not implemented')
+	if !is_valid_thread_label(dataset_id, 64) || !is_valid_thread_label(network_name, 16)
+		|| channel < min_channel || channel > max_channel || pan_id == 0
+		|| pan_id == u16(0xffff) || !is_nonzero_digest(key_digest) {
+		return errors.new_literal(err_invalid_dataset, .invalid_input, 'invalid thread dataset ref')
+	}
+	return DatasetRef{
+		dataset_id:       dataset_id.clone()
+		channel:          channel
+		pan_id:           pan_id
+		network_name:     network_name.clone()
+		active_timestamp: active_timestamp
+		key_digest:       key_digest
+		initialized:      true
+	}
 }
 
 // CertificationPolicy controls whether an uncertified Thread stack provider is accepted.
@@ -101,7 +108,7 @@ fn is_nonzero_digest(d inspect.Digest) bool {
 	if !d.is_valid() {
 		return false
 	}
-	raw := d.raw_bytes()
+	raw := d.bytes()
 	for i := 0; i < raw.len; i++ {
 		if raw[i] != 0 {
 			return true
@@ -129,6 +136,14 @@ pub fn (d &DatasetRef) exposes_raw_key_material() bool {
 pub fn (mut d DatasetRef) destroy() {
 	if !d.initialized {
 		return
+	}
+	unsafe {
+		if d.dataset_id != '' {
+			d.dataset_id.free()
+		}
+		if d.network_name != '' {
+			d.network_name.free()
+		}
 	}
 	d.initialized = false
 }
@@ -216,29 +231,127 @@ mut:
 	initialized bool
 }
 
+fn check_thread_ctx(ctx &bctx.Context) ! {
+	ctx.check() or {
+		code := errors.code_of(err)
+		errors.destroy_error(err)
+		if code == bctx.err_deadline_exceeded {
+			return errors.new_literal(err_deadline_exceeded, .timeout, 'context deadline exceeded')
+		}
+		if code == bctx.err_canceled {
+			return errors.new_literal(err_canceled, .canceled, 'context canceled')
+		}
+		return errors.new_literal(err_invalid_config, .invalid_input, 'uninitialized context')
+	}
+}
+
+fn map_thread_provider_err(err IError) IError {
+	code := errors.code_of(err)
+	errors.destroy_error(err)
+	if code == err_canceled || code == bctx.err_canceled {
+		return errors.new_literal(err_canceled, .canceled, 'thread operation canceled')
+	}
+	if code == err_deadline_exceeded || code == bctx.err_deadline_exceeded {
+		return errors.new_literal(err_deadline_exceeded, .timeout, 'thread operation deadline exceeded')
+	}
+	if code == err_invalid_dataset {
+		return errors.new_literal(err_invalid_dataset, .invalid_input, 'invalid thread dataset')
+	}
+	if code == err_uncertified_stack {
+		return errors.new_literal(err_uncertified_stack, .conflict, 'uncertified thread stack')
+	}
+	if code == err_invalid_state {
+		return errors.new_literal(err_invalid_state, .conflict, 'invalid thread state')
+	}
+	return errors.new_literal(err_provider_failed, .unavailable, 'thread provider failed')
+}
+
 // new_network validates cfg and provider (rejecting uncertified stacks when required).
 pub fn new_network(cfg NetworkConfig, provider ThreadProviderRef) !Network {
-	_ = cfg
-	_ = provider
-	return errors.new_literal(err_invalid_config, .unsupported, 'not implemented')
+	cfg.validate()!
+	provider.validate()!
+	if cfg.certification_policy == .require_certified && !provider.is_certified_stack {
+		return errors.new_literal(err_uncertified_stack, .conflict, 'certified thread stack required')
+	}
+	return Network{
+		cfg:         cfg
+		provider:    provider
+		cur_state:   .uncommissioned
+		mtx:         sync.new_mutex()
+		initialized: true
+	}
 }
 
 // attach validates dataset and attaches to the Thread mesh through provider.
 pub fn (mut n Network) attach(mut ctx bctx.Context, dataset &DatasetRef) ! {
-	_ = ctx
-	_ = dataset
-	return errors.new_literal(err_uninitialized, .unsupported, 'not implemented')
+	if !n.initialized || n.mtx == unsafe { nil } {
+		return errors.new_literal(err_uninitialized, .invalid_input, 'thread network not initialized')
+	}
+	check_thread_ctx(&ctx)!
+	if dataset == unsafe { nil } {
+		return errors.new_literal(err_invalid_dataset, .invalid_input, 'nil thread dataset')
+	}
+	dataset.validate()!
+	n.mtx.lock()
+	defer {
+		n.mtx.unlock()
+	}
+	if !n.initialized {
+		return errors.new_literal(err_uninitialized, .invalid_input, 'thread network not initialized')
+	}
+	n.provider.attach_fn(n.provider.self, mut ctx, dataset) or {
+		return map_thread_provider_err(err)
+	}
+	n.cur_state = .attached
 }
 
 // status queries NodeInfo from provider and fails closed if the sample is stale.
 pub fn (mut n Network) status(mut ctx bctx.Context) !NodeInfo {
-	_ = ctx
-	return errors.new_literal(err_uninitialized, .unsupported, 'not implemented')
+	if !n.initialized || n.mtx == unsafe { nil } {
+		return errors.new_literal(err_uninitialized, .invalid_input, 'thread network not initialized')
+	}
+	check_thread_ctx(&ctx)!
+	n.mtx.lock()
+	defer {
+		n.mtx.unlock()
+	}
+	if !n.initialized {
+		return errors.new_literal(err_uninitialized, .invalid_input, 'thread network not initialized')
+	}
+	if n.cur_state != .attached {
+		return errors.new_literal(err_invalid_state, .conflict, 'thread network is not attached')
+	}
+	info := n.provider.status_fn(n.provider.self, mut ctx) or {
+		return map_thread_provider_err(err)
+	}
+	info.validate()!
+	now_ns := n.cfg.clock.now_mono_ns() or {
+		errors.destroy_error(err)
+		return errors.new_literal(err_provider_failed, .unavailable, 'thread clock failed')
+	}
+	if !info.is_fresh(now_ns, n.cfg.max_status_age_ns) {
+		return errors.new_literal(err_stale_status, .timeout, 'thread node info is stale')
+	}
+	return info
 }
 
 // detach disconnects from the Thread mesh and transitions to .commissioned_offline.
 pub fn (mut n Network) detach() ! {
-	return errors.new_literal(err_uninitialized, .unsupported, 'not implemented')
+	if !n.initialized || n.mtx == unsafe { nil } {
+		return errors.new_literal(err_uninitialized, .invalid_input, 'thread network not initialized')
+	}
+	n.mtx.lock()
+	defer {
+		n.mtx.unlock()
+	}
+	if !n.initialized {
+		return errors.new_literal(err_uninitialized, .invalid_input, 'thread network not initialized')
+	}
+	if n.cur_state != .attached {
+		return errors.new_literal(err_invalid_state, .conflict, 'thread network is not attached')
+	}
+	n.provider.detach_fn(n.provider.self) or { return map_thread_provider_err(err) }
+	n.cur_state = .commissioned_offline
 }
 
 // state returns the current NetworkState of n.
@@ -254,5 +367,13 @@ pub fn (mut n Network) destroy() {
 	if !n.initialized {
 		return
 	}
+	if n.mtx != unsafe { nil } {
+		n.mtx.destroy()
+		unsafe {
+			free(n.mtx)
+		}
+		n.mtx = unsafe { nil }
+	}
+	n.cur_state = .unset
 	n.initialized = false
 }

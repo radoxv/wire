@@ -106,13 +106,18 @@ mut:
 
 // new_session_info constructs an owned SessionInfo cloning key_ref_id without raw key material.
 pub fn new_session_info(dev_addr u32, status SessionStatus, fcnt_up u32, fcnt_down u32, expires_at_unix_sec i64, key_ref_id string) !SessionInfo {
-	_ = dev_addr
-	_ = status
-	_ = fcnt_up
-	_ = fcnt_down
-	_ = expires_at_unix_sec
-	_ = key_ref_id
-	return errors.new_literal(err_invalid_config, .unsupported, 'not implemented')
+	if status == .unset || key_ref_id == '' {
+		return errors.new_literal(err_invalid_config, .invalid_input, 'invalid lorawan session info')
+	}
+	return SessionInfo{
+		dev_addr:            dev_addr
+		status:              status
+		fcnt_up:             fcnt_up
+		fcnt_down:           fcnt_down
+		expires_at_unix_sec: expires_at_unix_sec
+		key_ref_id:          key_ref_id.clone()
+		owned:               true
+	}
 }
 
 // exposes_raw_session_keys reports whether SessionInfo exposes raw AppSKey/NwkSKey. Always false.
@@ -129,6 +134,11 @@ pub fn (s &SessionInfo) is_expired(now_unix_sec i64) bool {
 pub fn (mut s SessionInfo) destroy() {
 	if !s.owned {
 		return
+	}
+	unsafe {
+		if s.key_ref_id != '' {
+			s.key_ref_id.free()
+		}
 	}
 	s.owned = false
 }
@@ -151,15 +161,24 @@ mut:
 
 // new_reading constructs an owned Reading cloning payload bytes.
 pub fn new_reading(fport u8, fcnt u32, payload []u8, acquired_at_unix_sec i64, observed_mono_ns u64, rssi_dbm i16, snr_quarter_db i8, confirmed bool) !Reading {
-	_ = fport
-	_ = fcnt
-	_ = payload
-	_ = acquired_at_unix_sec
-	_ = observed_mono_ns
-	_ = rssi_dbm
-	_ = snr_quarter_db
-	_ = confirmed
-	return errors.new_literal(err_invalid_fport, .unsupported, 'not implemented')
+	if payload.len > 242 {
+		return errors.new_literal(err_limit_exceeded, .limit_exceeded, 'lorawan reading payload exceeds 242 bytes')
+	}
+	mut cloned := []u8{len: payload.len}
+	for i := 0; i < payload.len; i++ {
+		cloned[i] = payload[i]
+	}
+	return Reading{
+		fport:                fport
+		fcnt:                 fcnt
+		payload:              cloned
+		acquired_at_unix_sec: acquired_at_unix_sec
+		observed_mono_ns:     observed_mono_ns
+		rssi_dbm:             rssi_dbm
+		snr_quarter_db:       snr_quarter_db
+		confirmed:            confirmed
+		owned:                true
+	}
 }
 
 // validate checks FPort (1..223) and payload length ceiling fail-closed.
@@ -179,6 +198,11 @@ pub fn (r &Reading) validate(max_payload int) ! {
 pub fn (mut r Reading) destroy() {
 	if !r.owned {
 		return
+	}
+	unsafe {
+		if r.payload.len > 0 || r.payload.data != nil {
+			r.payload.free()
+		}
 	}
 	r.owned = false
 }
@@ -216,43 +240,160 @@ struct TxRecord {
 // Single owner; call destroy() idempotently under -gc none.
 pub struct DutyCycleTracker {
 mut:
-	cfg         DutyCycleConfig
-	records     []TxRecord
-	mtx         &sync.Mutex = unsafe { nil }
-	initialized bool
+	cfg               DutyCycleConfig
+	records           []TxRecord
+	watermark_mono_ns u64
+	mtx               &sync.Mutex = unsafe { nil }
+	initialized       bool
+}
+
+fn duty_budget_ms(cfg DutyCycleConfig) u64 {
+	return (cfg.window_ns / u64(1_000_000)) * u64(cfg.max_duty_cycle_ppm) / u64(1_000_000)
+}
+
+fn (t &DutyCycleTracker) is_active_record(rec TxRecord, now_mono_ns u64) bool {
+	if rec.at_mono_ns > now_mono_ns {
+		return true
+	}
+	return (now_mono_ns - rec.at_mono_ns) < t.cfg.window_ns
+}
+
+fn (t &DutyCycleTracker) used_airtime_ms_locked(now_mono_ns u64) (u64, int) {
+	mut used := u64(0)
+	mut active := 0
+	for i := 0; i < t.records.len; i++ {
+		rec := t.records[i]
+		if t.is_active_record(rec, now_mono_ns) {
+			used += u64(rec.airtime_ms)
+			active++
+		}
+	}
+	return used, active
+}
+
+fn (mut t DutyCycleTracker) evict_expired_locked(now_mono_ns u64) {
+	mut write_idx := 0
+	for i := 0; i < t.records.len; i++ {
+		rec := t.records[i]
+		if t.is_active_record(rec, now_mono_ns) {
+			t.records[write_idx] = rec
+			write_idx++
+		}
+	}
+	unsafe {
+		t.records.trim(write_idx)
+	}
+	if now_mono_ns > t.watermark_mono_ns {
+		t.watermark_mono_ns = now_mono_ns
+	}
 }
 
 // new_duty_cycle_tracker validates cfg and constructs a sliding-window DutyCycleTracker.
 pub fn new_duty_cycle_tracker(cfg DutyCycleConfig) !DutyCycleTracker {
-	_ = cfg
-	return errors.new_literal(err_invalid_config, .unsupported, 'not implemented')
+	cfg.validate()!
+	init_cap := if cfg.max_history < 256 { cfg.max_history } else { 256 }
+	mut records := []TxRecord{cap: init_cap}
+	unsafe { records.flags.set(.noslices) }
+	return DutyCycleTracker{
+		cfg:         cfg
+		records:     records
+		mtx:         sync.new_mutex()
+		initialized: true
+	}
 }
 
 // can_transmit reports whether airtime_ms fits within the remaining budget at now_mono_ns.
 pub fn (mut t DutyCycleTracker) can_transmit(airtime_ms u32, now_mono_ns u64) bool {
-	_ = airtime_ms
-	_ = now_mono_ns
-	return false
+	if !t.initialized || t.mtx == unsafe { nil } || airtime_ms == 0
+		|| airtime_ms > t.cfg.max_airtime_ms {
+		return false
+	}
+	t.mtx.lock()
+	defer {
+		t.mtx.unlock()
+	}
+	if !t.initialized || now_mono_ns < t.watermark_mono_ns {
+		return false
+	}
+	budget := duty_budget_ms(t.cfg)
+	used, active := t.used_airtime_ms_locked(now_mono_ns)
+	return used <= budget && u64(airtime_ms) <= (budget - used) && active < t.cfg.max_history
 }
 
 // record_tx atomically checks and records a transmission of airtime_ms at now_mono_ns.
 // Leaves history unchanged on rejection.
 pub fn (mut t DutyCycleTracker) record_tx(airtime_ms u32, now_mono_ns u64) ! {
-	_ = airtime_ms
-	_ = now_mono_ns
-	return errors.new_literal(err_uninitialized, .unsupported, 'not implemented')
+	if !t.initialized || t.mtx == unsafe { nil } {
+		return errors.new_literal(err_uninitialized, .invalid_input, 'duty cycle tracker not initialized')
+	}
+	if airtime_ms == 0 || airtime_ms > t.cfg.max_airtime_ms {
+		return errors.new_literal(err_limit_exceeded, .limit_exceeded, 'airtime exceeds max_airtime_ms')
+	}
+	t.mtx.lock()
+	defer {
+		t.mtx.unlock()
+	}
+	if !t.initialized {
+		return errors.new_literal(err_uninitialized, .invalid_input, 'duty cycle tracker not initialized')
+	}
+	if now_mono_ns < t.watermark_mono_ns {
+		return errors.new_literal(err_duty_cycle_exceeded, .limit_exceeded, 'lorawan monotonic clock moved backward')
+	}
+	budget := duty_budget_ms(t.cfg)
+	used, active := t.used_airtime_ms_locked(now_mono_ns)
+	if used > budget || u64(airtime_ms) > (budget - used) {
+		return errors.new_literal(err_duty_cycle_exceeded, .limit_exceeded, 'lorawan duty cycle budget exceeded')
+	}
+	if active >= t.cfg.max_history {
+		return errors.new_literal(err_limit_exceeded, .limit_exceeded, 'lorawan duty cycle history capacity exceeded')
+	}
+	t.evict_expired_locked(now_mono_ns)
+	if now_mono_ns > t.watermark_mono_ns {
+		t.watermark_mono_ns = now_mono_ns
+	}
+	t.records << TxRecord{
+		at_mono_ns: now_mono_ns
+		airtime_ms: airtime_ms
+	}
 }
 
 // remaining_airtime_ms returns remaining allowable airtime milliseconds (exact u64) at now_mono_ns.
 pub fn (mut t DutyCycleTracker) remaining_airtime_ms(now_mono_ns u64) u64 {
-	_ = now_mono_ns
-	return 0
+	if !t.initialized || t.mtx == unsafe { nil } {
+		return 0
+	}
+	t.mtx.lock()
+	defer {
+		t.mtx.unlock()
+	}
+	if !t.initialized || now_mono_ns < t.watermark_mono_ns {
+		return 0
+	}
+	budget := duty_budget_ms(t.cfg)
+	used, _ := t.used_airtime_ms_locked(now_mono_ns)
+	if used >= budget {
+		return 0
+	}
+	return budget - used
 }
 
 // destroy releases owned DutyCycleTracker state idempotently under -gc none.
 pub fn (mut t DutyCycleTracker) destroy() {
 	if !t.initialized {
 		return
+	}
+	unsafe {
+		if t.records.len > 0 || t.records.data != nil {
+			t.records.free()
+		}
+	}
+	t.records = []TxRecord{}
+	if t.mtx != unsafe { nil } {
+		t.mtx.destroy()
+		unsafe {
+			free(t.mtx)
+		}
+		t.mtx = unsafe { nil }
 	}
 	t.initialized = false
 }
@@ -316,37 +457,174 @@ mut:
 	initialized  bool
 }
 
+fn check_lora_ctx(ctx &bctx.Context) ! {
+	ctx.check() or {
+		code := errors.code_of(err)
+		errors.destroy_error(err)
+		if code == bctx.err_deadline_exceeded {
+			return errors.new_literal(err_deadline_exceeded, .timeout, 'context deadline exceeded')
+		}
+		if code == bctx.err_canceled {
+			return errors.new_literal(err_canceled, .canceled, 'context canceled')
+		}
+		return errors.new_literal(err_invalid_config, .invalid_input, 'uninitialized context')
+	}
+}
+
+fn map_lora_provider_err(err IError) IError {
+	code := errors.code_of(err)
+	errors.destroy_error(err)
+	if code == err_canceled || code == bctx.err_canceled {
+		return errors.new_literal(err_canceled, .canceled, 'lorawan operation canceled')
+	}
+	if code == err_deadline_exceeded || code == bctx.err_deadline_exceeded {
+		return errors.new_literal(err_deadline_exceeded, .timeout, 'lorawan operation deadline exceeded')
+	}
+	if code == err_session_inactive {
+		return errors.new_literal(err_session_inactive, .conflict, 'lorawan session inactive')
+	}
+	if code == err_invalid_fport {
+		return errors.new_literal(err_invalid_fport, .invalid_input, 'invalid lorawan fport')
+	}
+	if code == err_limit_exceeded {
+		return errors.new_literal(err_limit_exceeded, .limit_exceeded, 'lorawan limit exceeded')
+	}
+	return errors.new_literal(err_provider_failed, .unavailable, 'lorawan provider failed')
+}
+
 // new_client validates cfg and provider before constructing a lorawan.Client.
 pub fn new_client(cfg ClientConfig, provider LorawanProviderRef) !Client {
-	_ = cfg
-	_ = provider
-	return errors.new_literal(err_invalid_config, .unsupported, 'not implemented')
+	cfg.validate()!
+	provider.validate()!
+	tracker := new_duty_cycle_tracker(cfg.duty_cycle)!
+	return Client{
+		cfg:         cfg
+		provider:    provider
+		tracker:     tracker
+		mtx:         sync.new_mutex()
+		initialized: true
+	}
 }
 
 // status queries opaque SessionInfo from provider without exposing raw keys.
 pub fn (mut c Client) status(mut ctx bctx.Context) !SessionInfo {
-	_ = ctx
-	return errors.new_literal(err_uninitialized, .unsupported, 'not implemented')
+	if !c.initialized || c.mtx == unsafe { nil } {
+		return errors.new_literal(err_uninitialized, .invalid_input, 'lorawan client not initialized')
+	}
+	check_lora_ctx(&ctx)!
+	c.mtx.lock()
+	if !c.initialized {
+		c.mtx.unlock()
+		return errors.new_literal(err_uninitialized, .invalid_input, 'lorawan client not initialized')
+	}
+	prov := c.provider
+	dev := c.cfg.device
+	c.mtx.unlock()
+	return prov.status_fn(prov.self, mut ctx, dev) or {
+		return map_lora_provider_err(err)
+	}
+}
+
+fn check_active_session_with(prov LorawanProviderRef, dev DeviceRef, clk observe.ClockRef, mut ctx bctx.Context) ! {
+	mut sess := prov.status_fn(prov.self, mut ctx, dev) or {
+		return map_lora_provider_err(err)
+	}
+	now_wall := clk.now_wall() or {
+		sess.destroy()
+		errors.destroy_error(err)
+		return errors.new_literal(err_provider_failed, .unavailable, 'lorawan wall clock failed')
+	}
+	is_exp := sess.is_expired(now_wall.unix_seconds())
+	sess.destroy()
+	if is_exp {
+		return errors.new_literal(err_session_inactive, .conflict, 'lorawan session is inactive or expired')
+	}
 }
 
 // uplink checks session status, FPort, payload cap, and duty-cycle budget before transmitting.
 pub fn (mut c Client) uplink(mut ctx bctx.Context, fport u8, payload []u8, airtime_ms u32, confirmed bool) !u32 {
-	_ = ctx
-	_ = fport
-	_ = payload
-	_ = airtime_ms
-	_ = confirmed
-	return errors.new_literal(err_uninitialized, .unsupported, 'not implemented')
+	if !c.initialized || c.mtx == unsafe { nil } {
+		return errors.new_literal(err_uninitialized, .invalid_input, 'lorawan client not initialized')
+	}
+	check_lora_ctx(&ctx)!
+	if fport < min_app_fport || fport > max_app_fport {
+		return errors.new_literal(err_invalid_fport, .invalid_input, 'lorawan application fport must be in 1..223')
+	}
+	if payload.len > c.cfg.duty_cycle.max_payload_bytes {
+		return errors.new_literal(err_limit_exceeded, .limit_exceeded, 'lorawan uplink payload exceeds ceiling')
+	}
+	if airtime_ms == 0 || airtime_ms > c.cfg.duty_cycle.max_airtime_ms {
+		return errors.new_literal(err_limit_exceeded, .limit_exceeded, 'lorawan airtime exceeds max_airtime_ms')
+	}
+	c.mtx.lock()
+	if !c.initialized {
+		c.mtx.unlock()
+		return errors.new_literal(err_uninitialized, .invalid_input, 'lorawan client not initialized')
+	}
+	prov := c.provider
+	dev := c.cfg.device
+	clk := c.cfg.clock
+	c.mtx.unlock()
+	check_active_session_with(prov, dev, clk, mut ctx)!
+	now_mono := clk.now_mono_ns() or {
+		errors.destroy_error(err)
+		return errors.new_literal(err_provider_failed, .unavailable, 'lorawan mono clock failed')
+	}
+	c.tracker.record_tx(airtime_ms, now_mono)!
+	fcnt_up := prov.uplink_fn(prov.self, mut ctx, dev, fport, payload, confirmed) or {
+		return map_lora_provider_err(err)
+	}
+	return fcnt_up
 }
 
 // receive_reading receives a Reading and rejects FPort violations or non-monotonic frame-counter replays.
 pub fn (mut c Client) receive_reading(mut ctx bctx.Context) !Reading {
-	_ = ctx
-	return errors.new_literal(err_uninitialized, .unsupported, 'not implemented')
+	if !c.initialized || c.mtx == unsafe { nil } {
+		return errors.new_literal(err_uninitialized, .invalid_input, 'lorawan client not initialized')
+	}
+	check_lora_ctx(&ctx)!
+	c.mtx.lock()
+	if !c.initialized {
+		c.mtx.unlock()
+		return errors.new_literal(err_uninitialized, .invalid_input, 'lorawan client not initialized')
+	}
+	prov := c.provider
+	dev := c.cfg.device
+	max_pay := c.cfg.duty_cycle.max_payload_bytes
+	c.mtx.unlock()
+	mut reading := prov.recv_fn(prov.self, mut ctx, dev, max_pay) or {
+		return map_lora_provider_err(err)
+	}
+	reading.validate(max_pay) or {
+		reading.destroy()
+		return err
+	}
+	c.mtx.lock()
+	defer {
+		c.mtx.unlock()
+	}
+	if !c.initialized {
+		reading.destroy()
+		return errors.new_literal(err_uninitialized, .invalid_input, 'lorawan client not initialized')
+	}
+	if c.has_rx_fcnt && reading.fcnt <= c.last_rx_fcnt {
+		reading.destroy()
+		return errors.new_literal(err_replay_detected, .conflict, 'lorawan frame counter replay detected')
+	}
+	c.last_rx_fcnt = reading.fcnt
+	c.has_rx_fcnt = true
+	return reading
 }
 
 // reset_session_replay resets local receive frame-counter replay tracking after an explicit OTAA rejoin.
 pub fn (mut c Client) reset_session_replay() {
+	if !c.initialized || c.mtx == unsafe { nil } {
+		return
+	}
+	c.mtx.lock()
+	defer {
+		c.mtx.unlock()
+	}
 	if !c.initialized {
 		return
 	}
@@ -356,13 +634,35 @@ pub fn (mut c Client) reset_session_replay() {
 
 // remaining_airtime_ms returns remaining regional TX budget (u64) at current monotonic time.
 pub fn (mut c Client) remaining_airtime_ms() !u64 {
-	return errors.new_literal(err_uninitialized, .unsupported, 'not implemented')
+	if !c.initialized || c.mtx == unsafe { nil } {
+		return errors.new_literal(err_uninitialized, .invalid_input, 'lorawan client not initialized')
+	}
+	c.mtx.lock()
+	defer {
+		c.mtx.unlock()
+	}
+	if !c.initialized {
+		return errors.new_literal(err_uninitialized, .invalid_input, 'lorawan client not initialized')
+	}
+	now_mono := c.cfg.clock.now_mono_ns() or {
+		errors.destroy_error(err)
+		return errors.new_literal(err_provider_failed, .unavailable, 'lorawan mono clock failed')
+	}
+	return c.tracker.remaining_airtime_ms(now_mono)
 }
 
 // destroy releases owned Client state idempotently under -gc none.
 pub fn (mut c Client) destroy() {
 	if !c.initialized {
 		return
+	}
+	c.tracker.destroy()
+	if c.mtx != unsafe { nil } {
+		c.mtx.destroy()
+		unsafe {
+			free(c.mtx)
+		}
+		c.mtx = unsafe { nil }
 	}
 	c.initialized = false
 }
