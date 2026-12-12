@@ -373,6 +373,19 @@ pub fn parse_endpoint(uri string, allowed_schemes []string, max_uri_bytes int) !
 		if close_br <= rest_start + 1 {
 			return errors.new_literal(err_invalid_uri, .invalid_input, 'invalid ipv6 host in uri')
 		}
+		mut has_colon := false
+		for i := rest_start + 1; i < close_br; i++ {
+			b := uri[i]
+			is_hex := (b >= `0` && b <= `9`) || (b >= `a` && b <= `f`) || (b >= `A` && b <= `F`)
+			if b == `:` {
+				has_colon = true
+			} else if !is_hex && b != `.` {
+				return errors.new_literal(err_invalid_uri, .invalid_input, 'invalid character in ipv6 literal')
+			}
+		}
+		if !has_colon {
+			return errors.new_literal(err_invalid_uri, .invalid_input, 'ipv6 literal must contain colon')
+		}
 		host_end = close_br + 1
 		if host_end < auth_end {
 			if uri[host_end] != `:` {

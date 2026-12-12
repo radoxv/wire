@@ -728,3 +728,27 @@ fn test_wire_cloned_trust_store_id_and_reconnect_state_gating() {
 	}
 	assert crm.close_calls == 1
 }
+
+fn test_wire_ipv6_literal_validation() ! {
+	schemes := ['https']
+	defer {
+		unsafe { (&array(&schemes)).free() }
+	}
+	mut ok_ep := parse_endpoint('https://[2001:db8::1]:8443/v1', schemes, 128)!
+	defer {
+		ok_ep.destroy()
+	}
+	assert ok_ep.host == '[2001:db8::1]' && ok_ep.port == 8443
+	if _ := parse_endpoint('https://[not-an-ip]:443/', schemes, 128) {
+		assert false
+	} else {
+		assert errors.code_of(err) == err_invalid_uri
+		errors.destroy_error(err)
+	}
+	if _ := parse_endpoint('https://[deadbeef]:443/', schemes, 128) {
+		assert false
+	} else {
+		assert errors.code_of(err) == err_invalid_uri
+		errors.destroy_error(err)
+	}
+}

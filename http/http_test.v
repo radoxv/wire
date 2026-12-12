@@ -863,3 +863,56 @@ fn test_http_server_shutdown_grace_expiry() {
 	srv.active = 0
 	srv.mtx.unlock()
 }
+
+struct OverloadProbe {
+mut:
+	srv           &Server = unsafe { nil }
+	saw_overload  bool
+	overload_code int
+}
+
+fn overload_probe_handler(mut ctx bctx.Context, req &Request, user_data voidptr) !Response {
+	mut probe := unsafe { &OverloadProbe(user_data) }
+	if _ := probe.srv.dispatch(mut ctx, req) {
+		probe.saw_overload = false
+	} else {
+		probe.saw_overload = true
+		probe.overload_code = errors.code_of(err)
+		errors.destroy_error(err)
+	}
+	return new_response(200, []Header{}, []u8{}, make_http_limits())
+}
+
+fn test_http_server_enforces_exact_max_concurrent_requests() ! {
+	mut mc, clk := make_http_clock()!
+	defer {
+		mc.destroy()
+	}
+	limits := make_http_limits()
+	mut srv := new_server(ServerConfig{
+		max_concurrent_requests: 1
+		max_routes:              4
+		limits:                  limits
+		shutdown_grace_ns:       1_000_000
+		clock:                   clk
+	})!
+	defer {
+		srv.destroy()
+	}
+	mut probe := OverloadProbe{
+		srv: &srv
+	}
+	srv.handle(.get, '/busy', overload_probe_handler, voidptr(&probe))!
+	mut root := bctx.background()
+	mut req := new_request(.get, '/busy', limits)!
+	defer {
+		req.destroy()
+	}
+	mut resp := srv.dispatch(mut root, &req)!
+	defer {
+		resp.destroy()
+	}
+	assert resp.status_code == 200
+	assert probe.saw_overload
+	assert probe.overload_code == err_server_overloaded
+}
