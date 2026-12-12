@@ -1,0 +1,96 @@
+drift = "0.3"
+id = "wire-can"
+intent = "Verify wire.can: ISO 11898-1 CAN/CAN FD arbitration ID bounds and DLC bijection, illegal flag rejection, error-state BusStatus classification, CANopen NodeRef COB-ID derivation, and honest non-safety-certified disclosure."
+
+[use]
+profile = "wire-api@1"
+
+[scope]
+surface = "wire.can"
+writes = []
+reads = []
+indirect = "none"
+
+[bind]
+code = ["can/*.v"]
+
+[cases.fd-dlc-bijection-12-and-64-bytes]
+at = ["unit"]
+writes = []
+when.operation = "can_fd_dlc_bijection"
+then.ok = true
+then.error_code = ""
+then.int_output = 9
+then.int_secondary = 64
+
+[cases.fd-rejects-non-iso-length-15]
+at = ["unit"]
+writes = []
+when.operation = "can_fd_invalid_len"
+when.int_input = 15
+then.ok = false
+then.error_code = "131204"
+then.category = "invalid_input"
+
+[cases.std-11bit-rejects-id-above-0x7ff]
+at = ["unit"]
+writes = []
+when.operation = "can_std_id_overflow"
+when.int_input = 2048
+then.ok = false
+then.error_code = "131203"
+then.category = "invalid_input"
+
+[cases.fd-frame-rejects-rtr-flag]
+at = ["unit"]
+writes = []
+when.operation = "can_fd_rtr_rejected"
+then.ok = false
+then.error_code = "131205"
+then.category = "invalid_input"
+
+[cases.bus-error-state-iso-thresholds]
+at = ["unit"]
+writes = []
+when.operation = "can_error_state_thresholds"
+then.ok = true
+then.error_code = ""
+then.status = "bus_off"
+then.bool_output = true
+
+[cases.canopen-node-cob-id-and-bounds]
+at = ["unit"]
+writes = []
+when.operation = "can_canopen_cob_id"
+when.int_input = 5
+then.ok = true
+then.error_code = ""
+then.int_output = 389
+then.int_secondary = 1797
+
+[cases.bus-rejects-fd-frame-on-classic-bus]
+at = ["unit"]
+writes = []
+when.operation = "can_classic_bus_rejects_fd"
+then.ok = false
+then.error_code = "131208"
+then.category = "unsupported"
+
+[cases.bus-send-blocked-when-bus-off-and-safety-false]
+at = ["unit"]
+writes = []
+when.operation = "can_bus_off_and_safety_predicate"
+then.ok = false
+then.error_code = "131207"
+then.category = "unavailable"
+then.bool_output = false
+
+[cases.classic-rtr-frame-and-split-sync-emcy-cob-ids]
+at = ["unit"]
+writes = []
+when.operation = "can_rtr_dlc_and_sync_emcy"
+when.int_input = 5
+then.ok = true
+then.error_code = ""
+then.int_output = 128
+then.int_secondary = 133

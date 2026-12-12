@@ -1,0 +1,92 @@
+drift = "0.3"
+id = "wire-timesync"
+intent = "Verify wire.timesync: exact overflow-checked 4-timestamp NTP/PTP offset/RTT/uncertainty math, negative RTT rejection, domain mismatch rejection, max-step guardrail, and monotonic locked->holdover->degraded transitions."
+
+[use]
+profile = "wire-api@1"
+
+[scope]
+surface = "wire.timesync"
+writes = []
+reads = []
+indirect = "none"
+
+[bind]
+code = ["timesync/*.v"]
+
+[cases.ntp-4-timestamp-signed-offset-and-rtt]
+at = ["unit"]
+writes = []
+when.operation = "ts_compute_signed_offset"
+then.ok = true
+then.error_code = ""
+then.int_output = 5000000
+then.int_secondary = 10000000
+
+[cases.negative-rtt-rejected-corrupt]
+at = ["unit"]
+writes = []
+when.operation = "ts_negative_rtt_rejected"
+then.ok = false
+then.error_code = "131504"
+then.category = "corrupt"
+
+[cases.overflowing-timestamps-rejected]
+at = ["unit"]
+writes = []
+when.operation = "ts_overflow_rejected"
+then.ok = false
+then.error_code = "131505"
+then.category = "invalid_input"
+
+[cases.step-limit-exceeded-atomic]
+at = ["unit"]
+writes = []
+when.operation = "ts_step_exceeded_atomic"
+then.ok = false
+then.error_code = "131506"
+then.category = "conflict"
+then.int_output = 1
+
+[cases.domain-mismatch-rejected]
+at = ["unit"]
+writes = []
+when.operation = "ts_domain_mismatch"
+then.ok = false
+then.error_code = "131507"
+then.category = "conflict"
+
+[cases.uncertainty-exceeded-rejected]
+at = ["unit"]
+writes = []
+when.operation = "ts_uncertainty_exceeded"
+then.ok = false
+then.error_code = "131508"
+then.category = "conflict"
+
+[cases.monotonic-holdover-and-degraded-transitions]
+at = ["unit"]
+writes = []
+when.operation = "ts_holdover_transitions"
+then.ok = true
+then.error_code = ""
+then.status = "degraded"
+then.bool_output = true
+then.bool_secondary = false
+
+[cases.invalid-ntp-stratum-zero-rejected]
+at = ["unit"]
+writes = []
+when.operation = "ts_invalid_stratum_zero"
+then.ok = false
+then.error_code = "131503"
+then.category = "invalid_input"
+
+[cases.negative-signed-offset-and-exact-uncertainty]
+at = ["unit"]
+writes = []
+when.operation = "ts_negative_offset_and_uncertainty"
+then.ok = true
+then.error_code = ""
+then.int_output = -5000000
+then.int_secondary = 5200000

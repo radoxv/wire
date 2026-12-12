@@ -1,0 +1,90 @@
+drift = "0.3"
+id = "wire-matter"
+intent = "Verify wire.matter: Fabric isolation, ACL privilege dominance, read-only attribute rejection, finite float/type checks, schema version validation, and commissioned Node read/write over MatterProviderRef."
+
+[use]
+profile = "wire-api@1"
+
+[scope]
+surface = "wire.matter"
+writes = []
+reads = []
+indirect = "none"
+
+[bind]
+code = ["matter/*.v"]
+
+[cases.commission-and-authorized-read]
+at = ["unit"]
+writes = []
+when.operation = "matter_commission_and_read"
+then.ok = true
+then.error_code = ""
+then.int_output = 2150
+then.bool_output = true
+
+[cases.cross-fabric-read-rejected]
+at = ["unit"]
+writes = []
+when.operation = "matter_cross_fabric_denied"
+then.ok = false
+then.error_code = "130803"
+then.category = "conflict"
+
+[cases.insufficient-acl-privilege-denied]
+at = ["unit"]
+writes = []
+when.operation = "matter_acl_denied"
+then.ok = false
+then.error_code = "130804"
+then.category = "conflict"
+
+[cases.write-to-read-only-attribute-rejected]
+at = ["unit"]
+writes = []
+when.operation = "matter_read_only_rejected"
+then.ok = false
+then.error_code = "130805"
+then.category = "conflict"
+
+[cases.write-type-mismatch-rejected]
+at = ["unit"]
+writes = []
+when.operation = "matter_type_mismatch"
+then.ok = false
+then.error_code = "130806"
+then.category = "invalid_input"
+
+[cases.write-nan-float-rejected]
+at = ["unit"]
+writes = []
+when.operation = "matter_nan_rejected"
+then.ok = false
+then.error_code = "130806"
+then.category = "invalid_input"
+
+[cases.write-oversized-bytes-rejected]
+at = ["unit"]
+writes = []
+when.operation = "matter_payload_limit_exceeded"
+when.int_limit = 8
+then.ok = false
+then.error_code = "130808"
+then.category = "limit_exceeded"
+
+[cases.zero-fabric-digest-rejected]
+at = ["unit"]
+writes = []
+when.operation = "matter_zero_fabric_rejected"
+then.ok = false
+then.error_code = "130801"
+then.category = "invalid_input"
+
+[cases.same-fabric-id-different-root-ca-denied-zero-calls]
+at = ["unit"]
+writes = []
+when.operation = "matter_same_id_diff_root_denied"
+then.ok = false
+then.error_code = "130803"
+then.category = "conflict"
+then.int_output = 0

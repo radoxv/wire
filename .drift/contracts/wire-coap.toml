@@ -1,0 +1,94 @@
+drift = "0.3"
+id = "wire-coap"
+intent = "Verify wire.coap: RFC 7252 binary header/token/options/payload codec, malformed packet rejection, error-atomic encode_packet_into, RFC 7641 §3.4 24-bit Observe freshness, token matching, and DTLS gating."
+
+[use]
+profile = "wire-api@1"
+
+[scope]
+surface = "wire.coap"
+writes = []
+reads = []
+indirect = "none"
+
+[bind]
+code = ["coap/*.v"]
+
+[cases.packet-roundtrip-extended-options-and-payload]
+at = ["unit"]
+writes = []
+when.operation = "coap_packet_roundtrip"
+then.ok = true
+then.error_code = ""
+then.int_output = 4660
+then.int_secondary = 2
+then.bool_output = true
+
+[cases.packet-rejects-tkl-gt-8]
+at = ["unit"]
+writes = []
+when.operation = "coap_reject_tkl_gt_8"
+then.ok = false
+then.error_code = "130503"
+then.category = "corrupt"
+
+[cases.packet-rejects-bare-payload-marker]
+at = ["unit"]
+writes = []
+when.operation = "coap_reject_bare_marker"
+then.ok = false
+then.error_code = "130503"
+then.category = "corrupt"
+
+[cases.encode-too-small-atomic]
+at = ["unit"]
+writes = []
+when.operation = "coap_encode_too_small_atomic"
+when.int_limit = 3
+then.ok = false
+then.error_code = "130506"
+then.category = "invalid_input"
+then.bool_output = true
+
+[cases.observe-24bit-wraparound-and-stale-rejection]
+at = ["unit"]
+writes = []
+when.operation = "coap_observe_wraparound"
+then.ok = true
+then.error_code = ""
+then.bool_output = true
+then.bool_secondary = false
+
+[cases.client-rejects-insecure-coap-without-opt-in]
+at = ["unit"]
+writes = []
+when.operation = "coap_insecure_rejected"
+then.ok = false
+then.error_code = "130507"
+then.category = "conflict"
+
+[cases.client-rejects-mismatched-response-token]
+at = ["unit"]
+writes = []
+when.operation = "coap_token_mismatch"
+then.ok = false
+then.error_code = "130504"
+then.category = "invalid_input"
+
+[cases.observe-handle-rejects-stale-notification-atomic]
+at = ["unit"]
+writes = []
+when.operation = "coap_observe_handle_stale"
+then.ok = false
+then.error_code = "130508"
+then.category = "conflict"
+then.int_output = 10
+
+[cases.observe-rfc7641-exact-128s-ordering-boundary]
+at = ["unit"]
+writes = []
+when.operation = "coap_observe_128s_boundary"
+then.ok = true
+then.error_code = ""
+then.bool_output = false
+then.bool_secondary = true

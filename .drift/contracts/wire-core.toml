@@ -1,0 +1,99 @@
+drift = "0.3"
+id = "wire-core"
+intent = "Verify root module wire (net.protocols): strict endpoint URI parsing and formatting, error-atomic *_into, CRC32C wire frame round-trip and tamper rejection, strict TLS requirement on secure schemes, and bounded Connection session lifecycle."
+
+[use]
+profile = "wire-api@1"
+
+[scope]
+surface = "wire"
+writes = []
+reads = []
+indirect = "none"
+
+[bind]
+code = ["*.v"]
+
+[cases.endpoint-parse-and-format-roundtrip]
+at = ["unit"]
+writes = []
+when.operation = "core_endpoint_roundtrip"
+when.text_arg = "mqtts://broker.acme.test:8883/telemetry"
+then.ok = true
+then.error_code = ""
+then.text_output = "mqtts://broker.acme.test:8883/telemetry"
+then.bool_output = true
+
+[cases.endpoint-rejects-userinfo-credentials]
+at = ["unit"]
+writes = []
+when.operation = "core_endpoint_userinfo_rejected"
+when.text_arg = "https://user:pass@api.acme.test:443/v1"
+then.ok = false
+then.error_code = "130003"
+then.category = "invalid_input"
+
+[cases.endpoint-rejects-unlisted-scheme]
+at = ["unit"]
+writes = []
+when.operation = "core_endpoint_disallowed_scheme"
+when.text_arg = "ftp://files.acme.test:21/data"
+then.ok = false
+then.error_code = "130004"
+then.category = "unsupported"
+
+[cases.frame-crc32c-roundtrip-and-tamper]
+at = ["unit"]
+writes = []
+when.operation = "core_frame_roundtrip_and_tamper"
+when.int_input = 42
+then.ok = true
+then.error_code = ""
+then.int_output = 42
+then.bool_output = true
+
+[cases.frame-bitflip-returns-corrupt-frame]
+at = ["unit"]
+writes = []
+when.operation = "core_frame_bitflip_corrupt"
+when.int_input = 42
+then.ok = false
+then.error_code = "130008"
+then.category = "corrupt"
+
+[cases.frame-encode-too-small-atomic]
+at = ["unit"]
+writes = []
+when.operation = "core_frame_encode_too_small"
+when.int_limit = 4
+then.ok = false
+then.error_code = "130007"
+then.category = "invalid_input"
+then.bool_output = true
+
+[cases.secure-scheme-rejects-plaintext-tls-policy]
+at = ["unit"]
+writes = []
+when.operation = "core_secure_scheme_plaintext_rejected"
+then.ok = false
+then.error_code = "130005"
+then.category = "conflict"
+
+[cases.connection-lifecycle-and-limits]
+at = ["unit"]
+writes = []
+when.operation = "core_connection_send_recv_close"
+then.ok = true
+then.error_code = ""
+then.int_output = 1
+then.int_secondary = 1
+then.status = "closed"
+
+[cases.reconnect-never-and-honest-tls-boundary]
+at = ["unit"]
+writes = []
+when.operation = "core_reconnect_never_and_tls_predicate"
+then.ok = false
+then.error_code = "130013"
+then.category = "conflict"
+then.bool_output = false

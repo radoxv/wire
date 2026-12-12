@@ -1,0 +1,93 @@
+drift = "0.3"
+id = "wire-dds"
+intent = "Verify wire.dds: OMG DDS RxO QoS compatibility law, domain isolation, versioned codec.schema Topic creation, keep_last eviction lost_samples accounting, keep_all fail-closed ceiling, and deadline miss tracking."
+
+[use]
+profile = "wire-api@1"
+
+[scope]
+surface = "wire.dds"
+writes = []
+reads = []
+indirect = "none"
+
+[bind]
+code = ["dds/*.v"]
+
+[cases.rxo-compatible-when-offered-exceeds-requested]
+at = ["unit"]
+writes = []
+when.operation = "dds_rxo_compatible"
+then.ok = true
+then.error_code = ""
+then.bool_output = true
+
+[cases.rxo-incompatible-reliability-rejected]
+at = ["unit"]
+writes = []
+when.operation = "dds_rxo_reliability_incompatible"
+then.ok = false
+then.error_code = "131303"
+then.category = "conflict"
+
+[cases.rxo-incompatible-deadline-rejected]
+at = ["unit"]
+writes = []
+when.operation = "dds_rxo_deadline_incompatible"
+then.ok = true
+then.error_code = ""
+then.bool_output = false
+
+[cases.keep-last-eviction-counts-lost-samples]
+at = ["unit"]
+writes = []
+when.operation = "dds_keep_last_lost_samples"
+when.int_limit = 2
+then.ok = true
+then.error_code = ""
+then.int_output = 2
+then.int_secondary = 1
+
+[cases.keep-all-full-fails-closed-atomic]
+at = ["unit"]
+writes = []
+when.operation = "dds_keep_all_full_atomic"
+when.int_limit = 2
+then.ok = false
+then.error_code = "131306"
+then.category = "limit_exceeded"
+then.int_output = 2
+
+[cases.domain-mismatch-rejected]
+at = ["unit"]
+writes = []
+when.operation = "dds_domain_mismatch"
+then.ok = false
+then.error_code = "131304"
+then.category = "conflict"
+
+[cases.reader-detects-missed-deadline]
+at = ["unit"]
+writes = []
+when.operation = "dds_missed_deadline_counted"
+then.ok = true
+then.error_code = ""
+then.bool_output = true
+then.int_output = 1
+
+[cases.qos-unset-rejected]
+at = ["unit"]
+writes = []
+when.operation = "dds_qos_unset_rejected"
+then.ok = false
+then.error_code = "131301"
+then.category = "invalid_input"
+
+[cases.unsupported-persistent-durability-rejected]
+at = ["unit"]
+writes = []
+when.operation = "dds_persistent_durability_rejected"
+then.ok = false
+then.error_code = "131311"
+then.category = "unsupported"
+then.bool_output = false

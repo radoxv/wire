@@ -1,0 +1,94 @@
+drift = "0.3"
+id = "wire-lorawan"
+intent = "Verify wire.lorawan: regional EU868/US915 ppm duty-cycle window accounting, atomic budget exhaustion rejection, FPort 1..223 enforcement, opaque SessionInfo without raw keys, and monotonic frame-counter replay rejection."
+
+[use]
+profile = "wire-api@1"
+
+[scope]
+surface = "wire.lorawan"
+writes = []
+reads = []
+indirect = "none"
+
+[bind]
+code = ["lorawan/*.v"]
+
+[cases.eu868-duty-cycle-exact-window-and-expiry]
+at = ["unit"]
+writes = []
+when.operation = "lora_duty_cycle_window"
+then.ok = true
+then.error_code = ""
+then.int_output = 400
+then.int_secondary = 1000
+
+[cases.duty-cycle-exceeded-fails-atomically]
+at = ["unit"]
+writes = []
+when.operation = "lora_duty_cycle_exceeded_atomic"
+then.ok = false
+then.error_code = "130903"
+then.category = "limit_exceeded"
+then.int_output = 400
+
+[cases.regional-ppm-cap-enforced]
+at = ["unit"]
+writes = []
+when.operation = "lora_region_cap_exceeded"
+when.int_input = 150000
+then.ok = false
+then.error_code = "130901"
+then.category = "invalid_input"
+
+[cases.fport-zero-mac-rejected-for-app-uplink]
+at = ["unit"]
+writes = []
+when.operation = "lora_fport_zero_rejected"
+when.int_input = 0
+then.ok = false
+then.error_code = "130904"
+then.category = "invalid_input"
+
+[cases.fport-reserved-224-rejected]
+at = ["unit"]
+writes = []
+when.operation = "lora_fport_reserved_rejected"
+when.int_input = 224
+then.ok = false
+then.error_code = "130904"
+then.category = "invalid_input"
+
+[cases.expired-session-blocks-uplink]
+at = ["unit"]
+writes = []
+when.operation = "lora_expired_session_rejected"
+then.ok = false
+then.error_code = "130906"
+then.category = "conflict"
+
+[cases.replay-frame-counter-rejected]
+at = ["unit"]
+writes = []
+when.operation = "lora_replay_fcnt_rejected"
+then.ok = false
+then.error_code = "130907"
+then.category = "conflict"
+
+[cases.session-info-never-exposes-raw-keys]
+at = ["unit"]
+writes = []
+when.operation = "lora_session_no_raw_keys"
+then.ok = true
+then.error_code = ""
+then.bool_output = false
+then.int_output = 7
+
+[cases.rejoin-resets-replay-and-accepts-abp-zero-joineui]
+at = ["unit"]
+writes = []
+when.operation = "lora_rejoin_and_abp_ok"
+then.ok = true
+then.error_code = ""
+then.int_output = 1
+then.bool_output = false

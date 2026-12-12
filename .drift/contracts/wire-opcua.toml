@@ -1,0 +1,93 @@
+drift = "0.3"
+id = "wire-opcua"
+intent = "Verify wire.opcua: TrustPolicy certificate pinning and anti-insecure defaults, NodeRef formatting, DataValue 32-bit StatusCode severity preservation, and Subscription sequence ordering and gap detection."
+
+[use]
+profile = "wire-api@1"
+
+[scope]
+surface = "wire.opcua"
+writes = []
+reads = []
+indirect = "none"
+
+[bind]
+code = ["opcua/*.v"]
+
+[cases.trust-policy-rejects-none-insecure-by-default]
+at = ["unit"]
+writes = []
+when.operation = "opcua_insecure_none_rejected"
+then.ok = false
+then.error_code = "131104"
+then.category = "conflict"
+
+[cases.client-rejects-mismatched-server-cert-pin]
+at = ["unit"]
+writes = []
+when.operation = "opcua_cert_pin_mismatch"
+then.ok = false
+then.error_code = "131105"
+then.category = "conflict"
+
+[cases.node-ref-format-into-and-too-small-atomic]
+at = ["unit"]
+writes = []
+when.operation = "opcua_noderef_format"
+then.ok = true
+then.error_code = ""
+then.text_output = "ns=2;s=Temperature"
+then.bool_output = true
+
+[cases.status-code-severity-partition]
+at = ["unit"]
+writes = []
+when.operation = "opcua_status_severity_partition"
+then.ok = true
+then.error_code = ""
+then.bool_output = true
+then.bool_secondary = false
+
+[cases.subscription-detects-gap-and-duplicate]
+at = ["unit"]
+writes = []
+when.operation = "opcua_subscription_sequence_tracking"
+then.ok = true
+then.error_code = ""
+then.int_output = 2
+then.status = "gap_detected"
+
+[cases.subscription-rejects-zero-sequence]
+at = ["unit"]
+writes = []
+when.operation = "opcua_subscription_zero_seq_rejected"
+then.ok = false
+then.error_code = "131108"
+then.category = "invalid_input"
+
+[cases.subscription-config-enforces-lifetime-3x-keepalive]
+at = ["unit"]
+writes = []
+when.operation = "opcua_sub_lifetime_rule"
+then.ok = false
+then.error_code = "131101"
+then.category = "invalid_input"
+
+[cases.client-read-preserves-status-and-timestamps]
+at = ["unit"]
+writes = []
+when.operation = "opcua_client_read_ok"
+then.ok = true
+then.error_code = ""
+then.bool_output = true
+then.int_output = 1700000000
+then.text_output = "1700000000000000000"
+
+[cases.subscription-handles-u32-wraparound-0xffffffff-to-1]
+at = ["unit"]
+writes = []
+when.operation = "opcua_subscription_u32_wrap"
+then.ok = true
+then.error_code = ""
+then.status = "in_order"
+then.int_output = 0

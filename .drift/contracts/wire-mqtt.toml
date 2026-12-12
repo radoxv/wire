@@ -1,0 +1,96 @@
+drift = "0.3"
+id = "wire-mqtt"
+intent = "Verify wire.mqtt: OASIS MQTT 5.0 canonical VBI codec, §4.7 topic validation and wildcard matching with $-prefix isolation, TLS and identity enforcement, bounded subscriptions, and honest QoS 2 disclosure."
+
+[use]
+profile = "wire-api@1"
+
+[scope]
+surface = "wire.mqtt"
+writes = []
+reads = []
+indirect = "none"
+
+[bind]
+code = ["mqtt/*.v"]
+
+[cases.vbi-roundtrip-boundary-values]
+at = ["unit"]
+writes = []
+when.operation = "mqtt_vbi_roundtrip"
+when.int_input = 268435455
+then.ok = true
+then.error_code = ""
+then.int_output = 268435455
+then.int_secondary = 4
+
+[cases.vbi-rejects-non-canonical-overlong]
+at = ["unit"]
+writes = []
+when.operation = "mqtt_vbi_non_canonical_rejected"
+then.ok = false
+then.error_code = "130404"
+then.category = "corrupt"
+
+[cases.topic-wildcard-and-dollar-isolation]
+at = ["unit"]
+writes = []
+when.operation = "mqtt_topic_match_dollar_isolation"
+then.ok = true
+then.error_code = ""
+then.bool_output = true
+then.bool_secondary = false
+
+[cases.topic-filter-rejects-mid-hash]
+at = ["unit"]
+writes = []
+when.operation = "mqtt_filter_invalid_hash"
+when.text_arg = "sensors/#/temp"
+then.ok = false
+then.error_code = "130403"
+then.category = "invalid_input"
+
+[cases.topic-name-rejects-wildcards]
+at = ["unit"]
+writes = []
+when.operation = "mqtt_topic_name_wildcard_rejected"
+when.text_arg = "sensors/+/temp"
+then.ok = false
+then.error_code = "130403"
+then.category = "invalid_input"
+
+[cases.client-rejects-plaintext-without-opt-in]
+at = ["unit"]
+writes = []
+when.operation = "mqtt_plaintext_rejected"
+then.ok = false
+then.error_code = "130407"
+then.category = "conflict"
+
+[cases.client-requires-valid-identity-and-bounds-subs]
+at = ["unit"]
+writes = []
+when.operation = "mqtt_connect_subscribe_limit"
+when.int_limit = 1
+then.ok = false
+then.error_code = "130406"
+then.category = "limit_exceeded"
+then.int_output = 1
+
+[cases.qos2-honest-exactly-once-predicate]
+at = ["unit"]
+writes = []
+when.operation = "mqtt_qos2_predicate"
+then.ok = true
+then.error_code = ""
+then.bool_output = false
+then.status = "at_least_once"
+
+[cases.client-rejects-uninitialized-identity-zero-connects]
+at = ["unit"]
+writes = []
+when.operation = "mqtt_invalid_identity_rejected"
+then.ok = false
+then.error_code = "130411"
+then.category = "invalid_input"
+then.int_output = 0

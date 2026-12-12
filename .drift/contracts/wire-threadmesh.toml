@@ -1,0 +1,91 @@
+drift = "0.3"
+id = "wire-threadmesh"
+intent = "Verify wire.threadmesh: opaque DatasetRef zero-key-exposure and IEEE 802.15.4 channel bounds, certified stack enforcement, attach/status/detach lifecycle, and monotonic NodeInfo freshness."
+
+[use]
+profile = "wire-api@1"
+
+[scope]
+surface = "wire.threadmesh"
+writes = []
+reads = []
+indirect = "none"
+
+[bind]
+code = ["threadmesh/*.v"]
+
+[cases.dataset-ref-valid-and-no-raw-keys]
+at = ["unit"]
+writes = []
+when.operation = "thread_dataset_valid"
+when.int_input = 15
+then.ok = true
+then.error_code = ""
+then.bool_output = false
+then.bool_secondary = false
+
+[cases.dataset-ref-rejects-channel-out-of-range]
+at = ["unit"]
+writes = []
+when.operation = "thread_dataset_bad_channel"
+when.int_input = 27
+then.ok = false
+then.error_code = "130703"
+then.category = "invalid_input"
+
+[cases.dataset-ref-rejects-zero-pan-or-digest]
+at = ["unit"]
+writes = []
+when.operation = "thread_dataset_zero_digest"
+then.ok = false
+then.error_code = "130703"
+then.category = "invalid_input"
+
+[cases.network-rejects-uncertified-stack-when-required]
+at = ["unit"]
+writes = []
+when.operation = "thread_uncertified_rejected"
+then.ok = false
+then.error_code = "130704"
+then.category = "conflict"
+
+[cases.network-attach-and-fresh-status]
+at = ["unit"]
+writes = []
+when.operation = "thread_attach_and_status"
+then.ok = true
+then.error_code = ""
+then.status = "attached"
+then.bool_output = true
+
+[cases.network-rejects-stale-node-info]
+at = ["unit"]
+writes = []
+when.operation = "thread_stale_status_rejected"
+then.ok = false
+then.error_code = "130706"
+then.category = "timeout"
+
+[cases.network-detach-transitions-state]
+at = ["unit"]
+writes = []
+when.operation = "thread_detach_ok"
+then.ok = true
+then.error_code = ""
+then.status = "commissioned_offline"
+
+[cases.network-status-before-attach-rejected]
+at = ["unit"]
+writes = []
+when.operation = "thread_status_unattached_rejected"
+then.ok = false
+then.error_code = "130705"
+then.category = "conflict"
+
+[cases.dataset-rejects-all-zero-initialized-digest]
+at = ["unit"]
+writes = []
+when.operation = "thread_dataset_all_zero_bytes_digest"
+then.ok = false
+then.error_code = "130703"
+then.category = "invalid_input"

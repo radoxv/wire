@@ -1,0 +1,99 @@
+drift = "0.3"
+id = "wire-discovery"
+intent = "Verify wire.discovery: RFC 6763 DNS-SD service type validation, unverified_hint trust invariant, monotonic TTL clamping and eviction, bounded cache capacity, and partial-result/error disclosure."
+
+[use]
+profile = "wire-api@1"
+
+[scope]
+surface = "wire.discovery"
+writes = []
+reads = []
+indirect = "none"
+
+[bind]
+code = ["discovery/*.v"]
+
+[cases.service-type-rfc6763-valid-and-invalid]
+at = ["unit"]
+writes = []
+when.operation = "disc_service_type_validation"
+when.text_arg = "_mqtt._tcp"
+when.text_secondary = "mqtt.tcp"
+then.ok = true
+then.error_code = ""
+then.bool_output = true
+then.bool_secondary = false
+
+[cases.find-tags-unverified-hint-and-authenticates-false]
+at = ["unit"]
+writes = []
+when.operation = "disc_find_unverified_hint"
+then.ok = true
+then.error_code = ""
+then.status = "unverified_hint"
+then.bool_output = false
+
+[cases.find-rejects-invalid-service-type]
+at = ["unit"]
+writes = []
+when.operation = "disc_find_invalid_type"
+when.text_arg = "_bad._sctp"
+then.ok = false
+then.error_code = "131403"
+then.category = "invalid_input"
+
+[cases.cache-clamps-ttl-and-evicts-monotonically]
+at = ["unit"]
+writes = []
+when.operation = "disc_ttl_clamp_and_evict"
+when.int_limit = 30
+then.ok = true
+then.error_code = ""
+then.int_output = 30
+then.int_secondary = 1
+
+[cases.cache-respects-max-entries-and-sets-truncated]
+at = ["unit"]
+writes = []
+when.operation = "disc_cache_bounded_truncated"
+when.int_limit = 2
+then.ok = true
+then.error_code = ""
+then.int_output = 2
+then.bool_output = true
+
+[cases.partial-result-preserves-error-count]
+at = ["unit"]
+writes = []
+when.operation = "disc_partial_result_preserved"
+then.ok = true
+then.error_code = ""
+then.bool_output = true
+then.int_output = 1
+
+[cases.record-with-zero-port-rejected]
+at = ["unit"]
+writes = []
+when.operation = "disc_zero_port_rejected"
+then.ok = false
+then.error_code = "131404"
+then.category = "corrupt"
+
+[cases.service-to-untrusted-endpoint-roundtrip]
+at = ["unit"]
+writes = []
+when.operation = "disc_to_endpoint"
+then.ok = true
+then.error_code = ""
+then.text_output = "mqtts://sensor1.local:8883/"
+
+[cases.cache-hit-preserves-partial-metadata-and-withdraw]
+at = ["unit"]
+writes = []
+when.operation = "disc_cache_partial_and_withdraw"
+then.ok = true
+then.error_code = ""
+then.bool_output = true
+then.int_output = 1
+then.int_secondary = 0

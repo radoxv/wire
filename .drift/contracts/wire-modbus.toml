@@ -1,0 +1,94 @@
+drift = "0.3"
+id = "wire-modbus"
+intent = "Verify wire.modbus: standard CRC-16/Modbus (0xA001) golden vector, RTU and TCP MBAP framing round-trip and tamper rejection, overlap-checked RegisterMap with ABCD/CDAB word order and linear scaling, and honest unauthenticated protocol disclosure."
+
+[use]
+profile = "wire-api@1"
+
+[scope]
+surface = "wire.modbus"
+writes = []
+reads = []
+indirect = "none"
+
+[bind]
+code = ["modbus/*.v"]
+
+[cases.crc16-modbus-standard-golden-vector]
+at = ["unit"]
+writes = []
+when.operation = "modbus_crc16_golden"
+when.text_arg = "123456789"
+then.ok = true
+then.error_code = ""
+then.int_output = 19255
+
+[cases.rtu-frame-roundtrip-and-bitflip-rejected]
+at = ["unit"]
+writes = []
+when.operation = "modbus_rtu_roundtrip_and_corrupt"
+then.ok = false
+then.error_code = "131004"
+then.category = "corrupt"
+then.bool_output = true
+
+[cases.tcp-mbap-roundtrip-and-bad-protocol-id]
+at = ["unit"]
+writes = []
+when.operation = "modbus_tcp_mbap_roundtrip_and_bad_proto"
+then.ok = false
+then.error_code = "131003"
+then.category = "corrupt"
+then.bool_output = true
+
+[cases.read-registers-pdu-enforces-max-125]
+at = ["unit"]
+writes = []
+when.operation = "modbus_pdu_quantity_overflow"
+when.int_input = 126
+then.ok = false
+then.error_code = "131008"
+then.category = "invalid_input"
+
+[cases.register-map-rejects-overlapping-32bit-span]
+at = ["unit"]
+writes = []
+when.operation = "modbus_map_overlap_rejected"
+then.ok = false
+then.error_code = "131006"
+then.category = "conflict"
+
+[cases.register-map-decodes-abcd-and-cdab-scaled]
+at = ["unit"]
+writes = []
+when.operation = "modbus_decode_word_orders"
+then.ok = true
+then.error_code = ""
+then.int_output = 305419896
+then.int_secondary = 305419896
+
+[cases.register-spec-rejects-nan-scale]
+at = ["unit"]
+writes = []
+when.operation = "modbus_nan_scale_rejected"
+then.ok = false
+then.error_code = "131009"
+then.category = "invalid_input"
+
+[cases.client-read-and-honest-no-auth-predicate]
+at = ["unit"]
+writes = []
+when.operation = "modbus_client_read_and_no_auth"
+then.ok = true
+then.error_code = ""
+then.int_output = 1
+then.bool_output = false
+
+[cases.scaled-value-nonidentity-and-tcp-unit-255]
+at = ["unit"]
+writes = []
+when.operation = "modbus_scaled_and_tcp_255"
+then.ok = true
+then.error_code = ""
+then.int_output = 255
+then.text_output = "25.5"

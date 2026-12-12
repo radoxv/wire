@@ -1,0 +1,95 @@
+drift = "0.3"
+id = "wire-ble"
+intent = "Verify wire.ble: OS permission fail-closed gating, RPA/NRPA rotating address non-stability, untrusted LTV advertisement parsing and malformed rejection, UUID round-trip, and GATT characteristic property/security enforcement."
+
+[use]
+profile = "wire-api@1"
+
+[scope]
+surface = "wire.ble"
+writes = []
+reads = []
+indirect = "none"
+
+[bind]
+code = ["ble/*.v"]
+
+[cases.uuid-16bit-and-128bit-roundtrip]
+at = ["unit"]
+writes = []
+when.operation = "ble_uuid_roundtrip"
+when.text_arg = "180f"
+then.ok = true
+then.error_code = ""
+then.text_output = "0000180f-0000-1000-8000-00805f9b34fb"
+then.bool_output = true
+
+[cases.advertisement-ltv-parsed-untrusted]
+at = ["unit"]
+writes = []
+when.operation = "ble_adv_parse_untrusted"
+then.ok = true
+then.error_code = ""
+then.int_output = 2
+then.bool_output = false
+
+[cases.advertisement-rejects-truncated-length]
+at = ["unit"]
+writes = []
+when.operation = "ble_adv_truncated_rejected"
+then.ok = false
+then.error_code = "130605"
+then.category = "corrupt"
+
+[cases.rpa-address-is-never-stable]
+at = ["unit"]
+writes = []
+when.operation = "ble_rpa_not_stable"
+then.ok = true
+then.error_code = ""
+then.bool_output = false
+then.bool_secondary = false
+
+[cases.adapter-rejects-denied-os-permission]
+at = ["unit"]
+writes = []
+when.operation = "ble_permission_denied"
+then.ok = false
+then.error_code = "130603"
+then.category = "conflict"
+
+[cases.adapter-enforces-characteristic-read-property]
+at = ["unit"]
+writes = []
+when.operation = "ble_read_property_denied"
+then.ok = false
+then.error_code = "130607"
+then.category = "conflict"
+
+[cases.adapter-enforces-link-security-level]
+at = ["unit"]
+writes = []
+when.operation = "ble_security_level_denied"
+then.ok = false
+then.error_code = "130607"
+then.category = "conflict"
+
+[cases.adapter-read-too-small-dst-atomic]
+at = ["unit"]
+writes = []
+when.operation = "ble_read_dst_too_small"
+when.int_limit = 2
+then.ok = false
+then.error_code = "130608"
+then.category = "invalid_input"
+then.bool_output = true
+
+[cases.gatt-standard-read-0x02-rejects-write]
+at = ["unit"]
+writes = []
+when.operation = "ble_gatt_spec_mask_0x02_read_only"
+when.int_input = 2
+then.ok = false
+then.error_code = "130607"
+then.category = "conflict"
+then.int_output = 8

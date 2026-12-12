@@ -1,0 +1,99 @@
+drift = "0.3"
+id = "wire-http"
+intent = "Verify wire.http: RFC 9110/9112 header injection and smuggling rejection, bounded streaming body reads, HTTPS redirect downgrade prohibition, idempotency-guarded retries, and concurrency-bounded Server with graceful shutdown."
+
+[use]
+profile = "wire-api@1"
+
+[scope]
+surface = "wire.http"
+writes = []
+reads = []
+indirect = "none"
+
+[bind]
+code = ["http/*.v"]
+
+[cases.header-rejects-crlf-injection-atomic]
+at = ["unit"]
+writes = []
+when.operation = "http_header_crlf_rejected"
+when.text_arg = "X-Trace"
+when.text_secondary = "ok\r\nX-Injected: evil"
+then.ok = false
+then.error_code = "130103"
+then.category = "invalid_input"
+then.int_output = 0
+
+[cases.header-rejects-smuggling-conflict]
+at = ["unit"]
+writes = []
+when.operation = "http_header_smuggling_rejected"
+then.ok = false
+then.error_code = "130103"
+then.category = "invalid_input"
+then.int_output = 1
+
+[cases.client-forbids-https-to-http-downgrade]
+at = ["unit"]
+writes = []
+when.operation = "http_redirect_downgrade_rejected"
+then.ok = false
+then.error_code = "130106"
+then.category = "conflict"
+
+[cases.client-enforces-max-redirects]
+at = ["unit"]
+writes = []
+when.operation = "http_redirect_limit_exceeded"
+when.int_limit = 2
+then.ok = false
+then.error_code = "130107"
+then.category = "limit_exceeded"
+
+[cases.client-blocks-non-idempotent-retry]
+at = ["unit"]
+writes = []
+when.operation = "http_post_retry_blocked"
+then.ok = false
+then.error_code = "130108"
+then.category = "conflict"
+then.int_output = 1
+
+[cases.client-retries-idempotent-get-success]
+at = ["unit"]
+writes = []
+when.operation = "http_get_retry_succeeds"
+then.ok = true
+then.error_code = ""
+then.int_output = 200
+then.int_secondary = 2
+
+[cases.response-streaming-body-enforces-max-bytes]
+at = ["unit"]
+writes = []
+when.operation = "http_streaming_body_cap"
+when.int_limit = 8
+then.ok = false
+then.error_code = "130105"
+then.category = "limit_exceeded"
+
+[cases.server-dispatch-and-graceful-shutdown]
+at = ["unit"]
+writes = []
+when.operation = "http_server_dispatch_and_shutdown"
+then.ok = false
+then.error_code = "130113"
+then.category = "closed"
+then.int_output = 200
+then.bool_output = false
+
+[cases.canceled-context-skips-transport]
+at = ["unit"]
+writes = []
+when.operation = "http_canceled_context_zero_calls"
+when.text_arg = "https://api.acme.test/ping"
+then.ok = false
+then.error_code = "130110"
+then.category = "canceled"
+then.int_output = 0

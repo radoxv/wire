@@ -1,0 +1,95 @@
+drift = "0.3"
+id = "wire-rpc"
+intent = "Verify wire.rpc: schema-first MethodSpec validation, deadline propagation, auth enforcement, codec.schema compatibility checks, typed Server routing, and flow.Channel backpressure Stream."
+
+[use]
+profile = "wire-api@1"
+
+[scope]
+surface = "wire.rpc"
+writes = []
+reads = []
+indirect = "none"
+
+[bind]
+code = ["rpc/*.v"]
+
+[cases.client-requires-deadline-when-configured]
+at = ["unit"]
+writes = []
+when.operation = "rpc_missing_deadline_rejected"
+then.ok = false
+then.error_code = "130206"
+then.category = "invalid_input"
+
+[cases.client-call-propagates-deadline-and-returns-ok]
+at = ["unit"]
+writes = []
+when.operation = "rpc_client_call_ok"
+then.ok = true
+then.error_code = ""
+then.bool_output = true
+then.bool_secondary = true
+
+[cases.server-rejects-missing-auth-subject]
+at = ["unit"]
+writes = []
+when.operation = "rpc_server_unauthenticated"
+then.ok = false
+then.error_code = "130205"
+then.category = "conflict"
+then.int_output = 0
+
+[cases.server-rejects-incompatible-schema-major]
+at = ["unit"]
+writes = []
+when.operation = "rpc_server_schema_major_mismatch"
+then.ok = false
+then.error_code = "130204"
+then.category = "conflict"
+
+[cases.server-enforces-codec-schema-evolution]
+at = ["unit"]
+writes = []
+when.operation = "rpc_schema_evolution_incompatible"
+then.ok = false
+then.error_code = "130204"
+then.category = "conflict"
+
+[cases.server-rejects-duplicate-method-registration]
+at = ["unit"]
+writes = []
+when.operation = "rpc_duplicate_method_rejected"
+then.ok = false
+then.error_code = "130211"
+then.category = "conflict"
+then.int_output = 1
+
+[cases.stream-backpressure-try-send-and-receive]
+at = ["unit"]
+writes = []
+when.operation = "rpc_stream_bounded_backpressure"
+when.int_limit = 2
+then.ok = true
+then.error_code = ""
+then.bool_output = false
+then.int_output = 2
+
+[cases.stream-rejects-oversized-message-atomic]
+at = ["unit"]
+writes = []
+when.operation = "rpc_stream_oversized_rejected"
+when.int_limit = 4
+then.ok = false
+then.error_code = "130209"
+then.category = "limit_exceeded"
+then.int_output = 0
+
+[cases.canceled-context-skips-rpc-transport]
+at = ["unit"]
+writes = []
+when.operation = "rpc_canceled_context_zero_calls"
+then.ok = false
+then.error_code = "130207"
+then.category = "canceled"
+then.int_output = 0

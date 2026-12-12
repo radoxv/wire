@@ -1,0 +1,98 @@
+drift = "0.3"
+id = "wire-messaging"
+intent = "Verify wire.messaging: scoped Publisher, idempotency-key deduplication, bounded prefetch/inflight, explicit ack/nack/expiry redelivery, dead-letter routing, conservation counters, and honest non-exactly-once effects predicate."
+
+[use]
+profile = "wire-api@1"
+
+[scope]
+surface = "wire.messaging"
+writes = []
+reads = []
+indirect = "none"
+
+[bind]
+code = ["messaging/*.v"]
+
+[cases.publish-receive-ack-conservation]
+at = ["unit"]
+writes = []
+when.operation = "msg_publish_receive_ack"
+then.ok = true
+then.error_code = ""
+then.int_output = 1
+then.int_secondary = 0
+then.bool_output = false
+
+[cases.idempotency-key-deduplicates-publish]
+at = ["unit"]
+writes = []
+when.operation = "msg_idempotency_dedup"
+then.ok = true
+then.error_code = ""
+then.int_output = 1
+then.int_secondary = 1
+
+[cases.prefetch-bounds-inflight-deliveries]
+at = ["unit"]
+writes = []
+when.operation = "msg_prefetch_limit"
+when.int_limit = 1
+then.ok = false
+then.error_code = "130305"
+then.category = "unavailable"
+then.int_output = 1
+
+[cases.nack-requeue-until-dead-letter]
+at = ["unit"]
+writes = []
+when.operation = "msg_nack_to_dead_letter"
+when.int_limit = 2
+then.ok = true
+then.error_code = ""
+then.int_output = 1
+then.int_secondary = 2
+
+[cases.expired-inflight-redelivered-by-monotonic-clock]
+at = ["unit"]
+writes = []
+when.operation = "msg_ack_timeout_redelivery"
+then.ok = true
+then.error_code = ""
+then.int_output = 1
+then.int_secondary = 2
+
+[cases.publisher-enforces-topic-prefix-scope]
+at = ["unit"]
+writes = []
+when.operation = "msg_topic_prefix_denied"
+then.ok = false
+then.error_code = "130311"
+then.category = "conflict"
+
+[cases.queue-depth-limit-atomic]
+at = ["unit"]
+writes = []
+when.operation = "msg_queue_full_atomic"
+when.int_limit = 2
+then.ok = false
+then.error_code = "130304"
+then.category = "limit_exceeded"
+then.int_output = 2
+
+[cases.unknown-ack-sequence-rejected]
+at = ["unit"]
+writes = []
+when.operation = "msg_unknown_ack_rejected"
+then.ok = false
+then.error_code = "130307"
+then.category = "not_found"
+
+[cases.stale-receipt-after-redelivery-rejected]
+at = ["unit"]
+writes = []
+when.operation = "msg_stale_receipt_rejected"
+then.ok = false
+then.error_code = "130306"
+then.category = "conflict"
+then.int_output = 1
