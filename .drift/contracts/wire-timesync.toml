@@ -90,3 +90,9 @@ then.ok = true
 then.error_code = ""
 then.int_output = -5000000
 then.int_secondary = 5200000
+
+[approval]
+behavior_ref = "dr2b:38ece7beef51"
+assurance_ref = "dr2a:7b8ff1aa70be"
+by = "Lukasz Radkiewicz"
+at = 2026-12-12T15:43:27Z

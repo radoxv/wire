@@ -88,3 +88,9 @@ then.ok = false
 then.error_code = "130803"
 then.category = "conflict"
 then.int_output = 0
+
+[approval]
+behavior_ref = "dr2b:7ee72b9d35b5"
+assurance_ref = "dr2a:34174ba0dc5e"
+by = "Lukasz Radkiewicz"
+at = 2026-12-12T15:43:27Z

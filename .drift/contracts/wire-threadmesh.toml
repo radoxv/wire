@@ -89,3 +89,9 @@ when.operation = "thread_dataset_all_zero_bytes_digest"
 then.ok = false
 then.error_code = "130703"
 then.category = "invalid_input"
+
+[approval]
+behavior_ref = "dr2b:c083d5242a5a"
+assurance_ref = "dr2a:eb4e63ed2eb1"
+by = "Lukasz Radkiewicz"
+at = 2026-12-12T15:43:27Z

@@ -92,3 +92,9 @@ then.ok = true
 then.error_code = ""
 then.int_output = 1
 then.bool_output = false
+
+[approval]
+behavior_ref = "dr2b:706e4b7ef5e8"
+assurance_ref = "dr2a:0ee769ac145e"
+by = "Lukasz Radkiewicz"
+at = 2026-12-12T15:43:27Z

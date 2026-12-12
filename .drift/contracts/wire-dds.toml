@@ -91,3 +91,9 @@ then.ok = false
 then.error_code = "131311"
 then.category = "unsupported"
 then.bool_output = false
+
+[approval]
+behavior_ref = "dr2b:2dcbd26b7fef"
+assurance_ref = "dr2a:a9dcba7a518d"
+by = "Lukasz Radkiewicz"
+at = 2026-12-12T15:43:27Z

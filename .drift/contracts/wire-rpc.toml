@@ -93,3 +93,9 @@ then.ok = false
 then.error_code = "130207"
 then.category = "canceled"
 then.int_output = 0
+
+[approval]
+behavior_ref = "dr2b:4195a43e3eb2"
+assurance_ref = "dr2a:7ef7c7cf5910"
+by = "Lukasz Radkiewicz"
+at = 2026-12-12T15:43:27Z

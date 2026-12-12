@@ -92,3 +92,9 @@ then.ok = true
 then.error_code = ""
 then.int_output = 255
 then.text_output = "25.5"
+
+[approval]
+behavior_ref = "dr2b:bd7269a12b69"
+assurance_ref = "dr2a:de6527ee91ec"
+by = "Lukasz Radkiewicz"
+at = 2026-12-12T15:43:27Z
