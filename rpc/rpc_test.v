@@ -7,6 +7,7 @@ import codec.schema
 import observe
 import security.identity
 import security.primitives
+import sync
 import time
 import wire
 import wire.http
@@ -619,4 +620,193 @@ fn test_rpc_stream_concurrent_seq_uniqueness() {
 		seen[int(m.sequence)] = true
 		destroy_rpc_stream_msg(m)
 	}
+}
+
+struct SyncRpcHandlerState {
+mut:
+	mtx   &sync.Mutex = unsafe { nil }
+	calls int
+}
+
+fn sync_rpc_handler(mut ctx bctx.Context, peer &identity.Identity, req &CallRequest, user_data voidptr) !CallReply {
+	_ = ctx
+	_ = peer
+	mut st := unsafe { &SyncRpcHandlerState(user_data) }
+	st.mtx.lock()
+	st.calls++
+	st.mtx.unlock()
+	return new_call_reply(.ok, req.payload, 'ok')
+}
+
+struct RpcDispatchWorkerArgs {
+mut:
+	srv   &Server            = unsafe { nil }
+	peer  &identity.Identity = unsafe { nil }
+	iters int
+	ok    bool
+}
+
+fn rpc_dispatch_worker(args &RpcDispatchWorkerArgs) {
+	mut a := unsafe { args }
+	mut bg := bctx.background()
+	v1 := schema.SchemaVersion{
+		major: 1
+		minor: 0
+	}
+	mut payload := [u8(7), 8, 9]
+	defer {
+		unsafe { payload.free() }
+	}
+	mut req := new_call_request('acme.v1.Math', 'Add', v1, '', payload) or {
+		errors.destroy_error(err)
+		return
+	}
+	defer {
+		req.destroy()
+	}
+	for i := 0; i < a.iters; i++ {
+		_ = a.srv.method_count()
+		mut reply := a.srv.dispatch(mut bg, a.peer, &req) or {
+			errors.destroy_error(err)
+			return
+		}
+		ok := reply.is_ok()
+		reply.destroy()
+		if !ok {
+			return
+		}
+	}
+	a.ok = true
+}
+
+fn test_rpc_server_concurrent_dispatch_tsan() ! {
+	mut mc := make_test_clock()!
+	defer {
+		mc.destroy()
+	}
+	clk := observe.manual_clock_ref(mc)!
+	mut srv := &Server{}
+	srv_val := new_server(ServerConfig{
+		binding:          .grpc_http2
+		max_methods:      4
+		compat_direction: .backward
+		type_evolution:   .exact_only
+		clock:            clk
+	}) or {
+		unsafe { free(srv) }
+		return err
+	}
+	unsafe {
+		*srv = srv_val
+	}
+	defer {
+		srv.destroy()
+		unsafe { free(srv) }
+	}
+	v1 := schema.SchemaVersion{
+		major: 1
+		minor: 0
+	}
+	fields := [
+		schema.FieldSpec{
+			id:          1
+			name:        'x'
+			kind:        .i64_t
+			requirement: .required
+			max_bytes:   0
+		},
+	]
+	defer {
+		unsafe { (&array(&fields)).free() }
+	}
+	mut req_schema := make_test_schema(v1, fields)!
+	defer {
+		req_schema.destroy()
+	}
+	mut spec := new_method_spec('acme.v1.Math', 'Add', v1, true, true, 64, 64)!
+	defer {
+		spec.destroy()
+	}
+	mut hmtx := &sync.Mutex{}
+	hmtx.init()
+	mut hst := &SyncRpcHandlerState{
+		mtx: hmtx
+	}
+	defer {
+		hmtx.destroy()
+		unsafe {
+			free(hmtx)
+			free(hst)
+		}
+	}
+	srv.register(spec, &req_schema, sync_rpc_handler, voidptr(hst))!
+
+	mut peer := &identity.Identity{}
+	peer_val := make_test_identity(clk) or {
+		unsafe { free(peer) }
+		return err
+	}
+	unsafe {
+		*peer = peer_val
+	}
+	defer {
+		peer.destroy()
+		unsafe { free(peer) }
+	}
+
+	mut spec2 := new_method_spec('acme.v1.Math', 'Sub', v1, true, true, 64, 64)!
+	defer {
+		spec2.destroy()
+	}
+	mut spec3 := new_method_spec('acme.v1.Math', 'Mul', v1, true, true, 64, 64)!
+	defer {
+		spec3.destroy()
+	}
+
+	mut w0 := &RpcDispatchWorkerArgs{
+		srv:   srv
+		peer:  peer
+		iters: 24
+	}
+	mut w1 := &RpcDispatchWorkerArgs{
+		srv:   srv
+		peer:  peer
+		iters: 24
+	}
+	mut w2 := &RpcDispatchWorkerArgs{
+		srv:   srv
+		peer:  peer
+		iters: 24
+	}
+	defer {
+		unsafe {
+			free(w0)
+			free(w1)
+			free(w2)
+		}
+	}
+	t0 := spawn rpc_dispatch_worker(w0)
+	t1 := spawn rpc_dispatch_worker(w1)
+	t2 := spawn rpc_dispatch_worker(w2)
+	// Concurrently register additional methods while dispatch/method_count workers run.
+	mut reg_ok := true
+	srv.register(spec2, &req_schema, sync_rpc_handler, voidptr(hst)) or {
+		errors.destroy_error(err)
+		reg_ok = false
+	}
+	srv.register(spec3, &req_schema, sync_rpc_handler, voidptr(hst)) or {
+		errors.destroy_error(err)
+		reg_ok = false
+	}
+	t0.wait()
+	t1.wait()
+	t2.wait()
+
+	assert reg_ok
+	assert w0.ok && w1.ok && w2.ok
+	hmtx.lock()
+	total := hst.calls
+	hmtx.unlock()
+	assert total == 72
+	assert srv.method_count() == 3
 }

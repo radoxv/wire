@@ -6,6 +6,7 @@ import base.errors
 import observe
 import security.identity
 import security.primitives
+import sync
 import tasks.resilience
 import time
 import wire
@@ -493,4 +494,313 @@ fn test_mqtt_client_security_and_session() ! {
 		free(ep_tls)
 		free(ep_plain)
 	}
+}
+
+struct SyncMqttProvider {
+mut:
+	mtx         &sync.Mutex = unsafe { nil }
+	next_pkt_id u16         = 1
+	pub_calls   int
+}
+
+fn sync_mqtt_connect(self voidptr, mut ctx bctx.Context, cfg &ClientConfig, id &identity.Identity) ! {
+	_ = self
+	_ = ctx
+	_ = cfg
+	_ = id
+}
+
+fn sync_mqtt_subscribe(self voidptr, mut ctx bctx.Context, filter string, qos Qos) !Qos {
+	_ = self
+	_ = ctx
+	_ = filter
+	return qos
+}
+
+fn sync_mqtt_unsubscribe(self voidptr, mut ctx bctx.Context, filter string) ! {
+	_ = self
+	_ = ctx
+	_ = filter
+}
+
+fn sync_mqtt_publish(self voidptr, mut ctx bctx.Context, msg &Message) !u16 {
+	_ = ctx
+	_ = msg
+	mut st := unsafe { &SyncMqttProvider(self) }
+	st.mtx.lock()
+	pid := st.next_pkt_id
+	st.next_pkt_id++
+	st.pub_calls++
+	st.mtx.unlock()
+	return pid
+}
+
+fn sync_mqtt_receive(self voidptr, mut ctx bctx.Context, limits MqttLimits) !Message {
+	_ = self
+	_ = ctx
+	_ = limits
+	mut p := [u8(42)]
+	defer {
+		unsafe { p.free() }
+	}
+	return new_message('sensors/room1/temp', p, .at_most_once_0, false, false, 0, '')
+}
+
+fn sync_mqtt_disconnect(self voidptr) ! {
+	_ = self
+}
+
+struct MqttSubWorkerArgs {
+mut:
+	client &Client = unsafe { nil }
+	filter string
+	iters  int
+	ok     bool
+}
+
+fn mqtt_sub_pub_worker(args &MqttSubWorkerArgs) {
+	mut a := unsafe { args }
+	mut bg := &bctx.Context{}
+	unsafe {
+		*bg = bctx.background()
+	}
+	mut payload := [u8(1), 2]
+	mut msg := &Message{}
+	msg_val := new_message('sensors/room1/temp', payload, .at_least_once_1, false, false,
+		0, '') or {
+		errors.destroy_error(err)
+		unsafe {
+			payload.free()
+			free(msg)
+			free(bg)
+		}
+		return
+	}
+	unsafe {
+		payload.free()
+		*msg = msg_val
+	}
+	mut all_ok := true
+	for i := 0; i < a.iters; i++ {
+		sub := a.client.subscribe(mut bg, a.filter, .at_least_once_1) or {
+			errors.destroy_error(err)
+			all_ok = false
+			break
+		}
+		destroy_mqtt_sub(sub)
+		_ = a.client.publish(mut bg, msg) or {
+			errors.destroy_error(err)
+			all_ok = false
+			break
+		}
+		a.client.unsubscribe(mut bg, a.filter) or {
+			errors.destroy_error(err)
+			all_ok = false
+			break
+		}
+	}
+	msg.destroy()
+	unsafe {
+		free(msg)
+		free(bg)
+	}
+	a.ok = all_ok
+}
+
+struct MqttStopFlag {
+mut:
+	mtx   &sync.Mutex = unsafe { nil }
+	ready bool
+	done  bool
+}
+
+struct MqttQueryWorkerArgs {
+mut:
+	client &Client       = unsafe { nil }
+	stop   &MqttStopFlag = unsafe { nil }
+	reads  int
+	ok     bool
+}
+
+fn mqtt_query_worker(args &MqttQueryWorkerArgs) {
+	mut a := unsafe { args }
+	for {
+		_ = a.client.is_connected()
+		_ = a.client.subscription_count()
+		a.reads++
+		a.stop.mtx.lock()
+		if !a.stop.ready {
+			a.stop.ready = true
+		}
+		done := a.stop.done
+		a.stop.mtx.unlock()
+		if done {
+			break
+		}
+	}
+	a.ok = true
+}
+
+fn wait_mqtt_reader_ready(mut stop MqttStopFlag) bool {
+	start := time.sys_mono_now()
+	for {
+		stop.mtx.lock()
+		r := stop.ready
+		stop.mtx.unlock()
+		if r {
+			return true
+		}
+		now := time.sys_mono_now()
+		if now >= start && (now - start) >= u64(5_000_000_000) {
+			return false
+		}
+		time.sleep(100 * time.microsecond)
+	}
+	return false
+}
+
+fn test_mqtt_client_concurrent_sub_pub_and_queries_tsan() ! {
+	mut mc := make_test_clock()!
+	defer {
+		mc.destroy()
+	}
+	clk := observe.manual_clock_ref(mc)!
+	schemes := ['mqtts']
+	defer {
+		unsafe { (&array(&schemes)).free() }
+	}
+	mut ep_tls := wire.parse_endpoint('mqtts://broker.acme.test:8883', schemes, 128)!
+	defer {
+		ep_tls.destroy()
+	}
+	mut pmtx := &sync.Mutex{}
+	pmtx.init()
+	mut pst := &SyncMqttProvider{
+		mtx: pmtx
+	}
+	defer {
+		pmtx.destroy()
+		unsafe {
+			free(pmtx)
+			free(pst)
+		}
+	}
+	prov := MqttProviderRef{
+		self:           voidptr(pst)
+		connect_fn:     sync_mqtt_connect
+		subscribe_fn:   sync_mqtt_subscribe
+		unsubscribe_fn: sync_mqtt_unsubscribe
+		publish_fn:     sync_mqtt_publish
+		receive_fn:     sync_mqtt_receive
+		disconnect_fn:  sync_mqtt_disconnect
+		supports_tls:   true
+		name:           'sync-mqtt'
+	}
+	mut client := &Client{}
+	client_val := new_client(ClientConfig{
+		client_id:       'c-tsan'
+		endpoint:        ep_tls
+		tls:             wire.TlsPolicy{
+			mode:            .verify_strict
+			min_version:     .tls_1_3
+			verify_hostname: true
+			trust_store_id:  'roots'
+		}
+		reconnect:       wire.ReconnectPolicy{
+			mode: .never
+		}
+		keep_alive_mode: .seconds
+		keep_alive_sec:  30
+		clean_start:     true
+		limits:          MqttLimits{
+			max_remaining_bytes: 256
+			max_topic_bytes:     64
+			max_subscriptions:   8
+			max_inflight:        8
+		}
+		plaintext:       .forbid_plaintext
+		clock:           clk
+	}, prov) or {
+		unsafe { free(client) }
+		return err
+	}
+	unsafe {
+		*client = client_val
+	}
+	defer {
+		client.destroy()
+		unsafe { free(client) }
+	}
+
+	mut id := make_test_identity(clk)!
+	defer {
+		id.destroy()
+	}
+	mut bg := bctx.background()
+	client.connect(mut bg, &id)!
+
+	mut w0 := &MqttSubWorkerArgs{
+		client: client
+		filter: 'sensors/+/temp'
+		iters:  200
+	}
+	mut w1 := &MqttSubWorkerArgs{
+		client: client
+		filter: 'alerts/+/crit'
+		iters:  200
+	}
+	mut smtx := &sync.Mutex{}
+	smtx.init()
+	mut stop := &MqttStopFlag{
+		mtx: smtx
+	}
+	mut wq := &MqttQueryWorkerArgs{
+		client: client
+		stop:   stop
+	}
+	defer {
+		smtx.destroy()
+		unsafe {
+			free(smtx)
+			free(stop)
+			free(w0)
+			free(w1)
+			free(wq)
+		}
+	}
+	tq := spawn mqtt_query_worker(wq)
+	ready_ok := wait_mqtt_reader_ready(mut stop)
+	t0 := spawn mqtt_sub_pub_worker(w0)
+	t1 := spawn mqtt_sub_pub_worker(w1)
+	t0.wait()
+	t1.wait()
+	// Also exercise disconnect/connect transitions while query worker reads is_connected(),
+	// without propagating errors before joining tq.
+	mut dc_ok := true
+	client.disconnect() or {
+		errors.destroy_error(err)
+		dc_ok = false
+	}
+	mut rc_ok := true
+	client.connect(mut bg, &id) or {
+		errors.destroy_error(err)
+		rc_ok = false
+	}
+	smtx.lock()
+	stop.done = true
+	smtx.unlock()
+	tq.wait()
+
+	assert ready_ok
+	assert dc_ok && rc_ok
+	assert w0.ok && w1.ok && wq.ok
+	assert wq.reads > 0
+	assert client.is_connected()
+	assert client.subscription_count() == 0
+	pmtx.lock()
+	pubs := pst.pub_calls
+	pmtx.unlock()
+	assert pubs == 400
+	client.disconnect()!
+	assert !client.is_connected()
 }

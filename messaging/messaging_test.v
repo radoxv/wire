@@ -551,3 +551,175 @@ fn test_messaging_acked_and_dead_letter_compaction() {
 	assert b.dead_letter_count() == 4
 	assert b.state.entries.len <= 2
 }
+
+struct MsgPubWorkerArgs {
+mut:
+	pub_ptr &Publisher = unsafe { nil }
+	broker  &Broker    = unsafe { nil }
+	iters   int
+	ok      bool
+}
+
+fn msg_pub_worker(args &MsgPubWorkerArgs) {
+	mut a := unsafe { args }
+	mut root := bctx.background()
+	mut payload := [u8(1), 2, 3]
+	defer {
+		unsafe { payload.free() }
+	}
+	for i := 0; i < a.iters; i++ {
+		_ = a.pub_ptr.publish(mut root, MessageInput{
+			id:      'm'
+			topic:   'conc.ev'
+			payload: payload
+		}) or {
+			errors.destroy_error(err)
+			return
+		}
+		_ = a.broker.stats()
+		_ = a.broker.dead_letter_count()
+	}
+	a.ok = true
+}
+
+struct MsgSubWorkerArgs {
+mut:
+	sub_ptr  &Subscription = unsafe { nil }
+	expected int
+	acked    int
+	ok       bool
+}
+
+fn msg_sub_worker(args &MsgSubWorkerArgs) {
+	mut a := unsafe { args }
+	mut root := bctx.background()
+	mut last_progress := time.sys_mono_now()
+	for a.acked < a.expected {
+		mut msg, has := a.sub_ptr.try_receive(mut root) or {
+			errors.destroy_error(err)
+			return
+		}
+		if has {
+			a.sub_ptr.ack(msg.receipt) or {
+				msg.destroy()
+				errors.destroy_error(err)
+				return
+			}
+			msg.destroy()
+			a.acked++
+			last_progress = time.sys_mono_now()
+		} else {
+			now := time.sys_mono_now()
+			if now >= last_progress && (now - last_progress) >= u64(5_000_000_000) {
+				return
+			}
+			time.sleep(100 * time.microsecond)
+		}
+	}
+	a.ok = true
+}
+
+fn test_messaging_concurrent_publish_consume_and_stats_tsan() ! {
+	mut mc, clk := make_msg_clock()!
+	defer {
+		mc.destroy()
+	}
+	mut broker := &Broker{}
+	broker_val := new_broker(BrokerConfig{
+		semantics:      .at_least_once
+		ordering:       .per_key_fifo
+		limits:         MessagingLimits{
+			max_payload_bytes: 64
+			max_topic_bytes:   64
+			max_id_bytes:      64
+			max_inflight:      8
+			max_queue_depth:   64
+			max_redeliveries:  2
+			max_dedup_entries: 8
+		}
+		ack_timeout_ns: 5_000_000
+		clock:          clk
+	}) or {
+		unsafe { free(broker) }
+		return err
+	}
+	unsafe {
+		*broker = broker_val
+	}
+	defer {
+		broker.destroy()
+		unsafe { free(broker) }
+	}
+	mut p1 := &Publisher{}
+	p1_val := broker.open_publisher('conc.') or {
+		unsafe { free(p1) }
+		return err
+	}
+	unsafe {
+		*p1 = p1_val
+	}
+	defer {
+		p1.destroy()
+		unsafe { free(p1) }
+	}
+	mut p2 := &Publisher{}
+	p2_val := broker.open_publisher('conc.') or {
+		unsafe { free(p2) }
+		return err
+	}
+	unsafe {
+		*p2 = p2_val
+	}
+	defer {
+		p2.destroy()
+		unsafe { free(p2) }
+	}
+	mut sub := &Subscription{}
+	sub_val := broker.open_subscription('conc.ev', 'c-conc', 8) or {
+		unsafe { free(sub) }
+		return err
+	}
+	unsafe {
+		*sub = sub_val
+	}
+	defer {
+		sub.destroy()
+		unsafe { free(sub) }
+	}
+
+	mut pw1 := &MsgPubWorkerArgs{
+		pub_ptr: p1
+		broker:  broker
+		iters:   16
+	}
+	mut pw2 := &MsgPubWorkerArgs{
+		pub_ptr: p2
+		broker:  broker
+		iters:   16
+	}
+	mut sw := &MsgSubWorkerArgs{
+		sub_ptr:  sub
+		expected: 32
+	}
+	defer {
+		unsafe {
+			free(pw1)
+			free(pw2)
+			free(sw)
+		}
+	}
+	tp1 := spawn msg_pub_worker(pw1)
+	tp2 := spawn msg_pub_worker(pw2)
+	ts := spawn msg_sub_worker(sw)
+	tp1.wait()
+	tp2.wait()
+	ts.wait()
+
+	assert pw1.ok && pw2.ok && sw.ok
+	assert sw.acked == 32
+	st := broker.stats()
+	assert st.unique_published == 32
+	assert st.acked == 32
+	assert st.queued == 0
+	assert st.in_flight == 0
+}

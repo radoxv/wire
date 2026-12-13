@@ -228,6 +228,7 @@ mut:
 	provider    ThreadProviderRef
 	cur_state   NetworkState
 	mtx         &sync.Mutex = unsafe { nil }
+	state_mtx   &sync.Mutex = unsafe { nil }
 	initialized bool
 }
 
@@ -278,13 +279,28 @@ pub fn new_network(cfg NetworkConfig, provider ThreadProviderRef) !Network {
 		provider:    provider
 		cur_state:   .uncommissioned
 		mtx:         sync.new_mutex()
+		state_mtx:   sync.new_mutex()
 		initialized: true
 	}
 }
 
+fn (n &Network) load_state() NetworkState {
+	mut sm := n.state_mtx
+	sm.lock()
+	st := n.cur_state
+	sm.unlock()
+	return st
+}
+
+fn (mut n Network) store_state(st NetworkState) {
+	n.state_mtx.lock()
+	n.cur_state = st
+	n.state_mtx.unlock()
+}
+
 // attach validates dataset and attaches to the Thread mesh through provider.
 pub fn (mut n Network) attach(mut ctx bctx.Context, dataset &DatasetRef) ! {
-	if !n.initialized || n.mtx == unsafe { nil } {
+	if !n.initialized || n.mtx == unsafe { nil } || n.state_mtx == unsafe { nil } {
 		return errors.new_literal(err_uninitialized, .invalid_input, 'thread network not initialized')
 	}
 	check_thread_ctx(&ctx)!
@@ -302,12 +318,12 @@ pub fn (mut n Network) attach(mut ctx bctx.Context, dataset &DatasetRef) ! {
 	n.provider.attach_fn(n.provider.self, mut ctx, dataset) or {
 		return map_thread_provider_err(err)
 	}
-	n.cur_state = .attached
+	n.store_state(.attached)
 }
 
 // status queries NodeInfo from provider and fails closed if the sample is stale.
 pub fn (mut n Network) status(mut ctx bctx.Context) !NodeInfo {
-	if !n.initialized || n.mtx == unsafe { nil } {
+	if !n.initialized || n.mtx == unsafe { nil } || n.state_mtx == unsafe { nil } {
 		return errors.new_literal(err_uninitialized, .invalid_input, 'thread network not initialized')
 	}
 	check_thread_ctx(&ctx)!
@@ -318,7 +334,7 @@ pub fn (mut n Network) status(mut ctx bctx.Context) !NodeInfo {
 	if !n.initialized {
 		return errors.new_literal(err_uninitialized, .invalid_input, 'thread network not initialized')
 	}
-	if n.cur_state != .attached {
+	if n.load_state() != .attached {
 		return errors.new_literal(err_invalid_state, .conflict, 'thread network is not attached')
 	}
 	info := n.provider.status_fn(n.provider.self, mut ctx) or {
@@ -337,7 +353,7 @@ pub fn (mut n Network) status(mut ctx bctx.Context) !NodeInfo {
 
 // detach disconnects from the Thread mesh and transitions to .commissioned_offline.
 pub fn (mut n Network) detach() ! {
-	if !n.initialized || n.mtx == unsafe { nil } {
+	if !n.initialized || n.mtx == unsafe { nil } || n.state_mtx == unsafe { nil } {
 		return errors.new_literal(err_uninitialized, .invalid_input, 'thread network not initialized')
 	}
 	n.mtx.lock()
@@ -347,25 +363,33 @@ pub fn (mut n Network) detach() ! {
 	if !n.initialized {
 		return errors.new_literal(err_uninitialized, .invalid_input, 'thread network not initialized')
 	}
-	if n.cur_state != .attached {
+	if n.load_state() != .attached {
 		return errors.new_literal(err_invalid_state, .conflict, 'thread network is not attached')
 	}
 	n.provider.detach_fn(n.provider.self) or { return map_thread_provider_err(err) }
-	n.cur_state = .commissioned_offline
+	n.store_state(.commissioned_offline)
 }
 
-// state returns the current NetworkState of n.
+// state returns the current NetworkState of n under state_mtx (safe to call from provider callbacks).
 pub fn (n &Network) state() NetworkState {
-	if !n.initialized {
+	if !n.initialized || n.state_mtx == unsafe { nil } {
 		return .unset
 	}
-	return n.cur_state
+	return n.load_state()
 }
 
 // destroy releases owned Network state idempotently under -gc none.
 pub fn (mut n Network) destroy() {
 	if !n.initialized {
 		return
+	}
+	n.initialized = false
+	if n.state_mtx != unsafe { nil } {
+		n.state_mtx.destroy()
+		unsafe {
+			free(n.state_mtx)
+		}
+		n.state_mtx = unsafe { nil }
 	}
 	if n.mtx != unsafe { nil } {
 		n.mtx.destroy()
@@ -375,5 +399,4 @@ pub fn (mut n Network) destroy() {
 		n.mtx = unsafe { nil }
 	}
 	n.cur_state = .unset
-	n.initialized = false
 }

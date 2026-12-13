@@ -4,6 +4,7 @@ import base.clock
 import base.context as bctx
 import base.errors
 import observe
+import sync
 import time
 
 struct MockCanProvider {
@@ -427,4 +428,161 @@ fn test_can_reentrant_status_in_provider_callback() ! {
 	bus_box[0].send(mut ctx, &frame)!
 	assert prov_state.sent_count == 1
 	assert prov_state.saw_active
+}
+
+struct SyncCanProvider {
+mut:
+	mtx        &sync.Mutex = unsafe { nil }
+	sent_count int
+	recv_count int
+}
+
+fn sync_can_send(self voidptr, mut ctx bctx.Context, frame &Frame) ! {
+	_ = ctx
+	_ = frame
+	mut st := unsafe { &SyncCanProvider(self) }
+	st.mtx.lock()
+	st.sent_count++
+	st.mtx.unlock()
+}
+
+fn sync_can_recv(self voidptr, mut ctx bctx.Context) !Frame {
+	_ = ctx
+	mut st := unsafe { &SyncCanProvider(self) }
+	st.mtx.lock()
+	st.recv_count++
+	st.mtx.unlock()
+	mut data := [u8(1), 2, 3, 4]
+	defer {
+		unsafe { data.free() }
+	}
+	return new_frame(.classic_std_11, 0x102, false, false, false, data, 1000)
+}
+
+fn sync_can_status(self voidptr) !BusStatus {
+	_ = self
+	return BusStatus{
+		state:   .error_active
+		quality: .valid
+	}
+}
+
+struct CanWorkerArgs {
+mut:
+	bus   &Bus = unsafe { nil }
+	iters int
+	ok    bool
+}
+
+fn can_concurrent_worker(args &CanWorkerArgs) {
+	mut a := unsafe { args }
+	mut ctx := bctx.background()
+	mut data := [u8(0x10), 0x20]
+	defer {
+		unsafe { data.free() }
+	}
+	mut frame := new_frame(.classic_std_11, 0x120, false, false, false, data, 10) or {
+		errors.destroy_error(err)
+		return
+	}
+	defer {
+		frame.destroy()
+	}
+	for i := 0; i < a.iters; i++ {
+		a.bus.send(mut ctx, &frame) or {
+			errors.destroy_error(err)
+			return
+		}
+		mut rx := a.bus.receive(mut ctx) or {
+			errors.destroy_error(err)
+			return
+		}
+		rx.destroy()
+		st := a.bus.status() or {
+			errors.destroy_error(err)
+			return
+		}
+		if !st.is_healthy() {
+			return
+		}
+	}
+	a.ok = true
+}
+
+fn test_can_bus_concurrent_send_recv_status_tsan() ! {
+	mut mc := clock.new_manual_clock(clock.from_v_time(time.unix(1700000000), .manual)!, 0)!
+	defer {
+		mc.destroy()
+	}
+	clk_ref := observe.manual_clock_ref(mc)!
+	mut pmtx := &sync.Mutex{}
+	pmtx.init()
+	mut pst := &SyncCanProvider{
+		mtx: pmtx
+	}
+	defer {
+		pmtx.destroy()
+		unsafe {
+			free(pmtx)
+			free(pst)
+		}
+	}
+	prov := CanProviderRef{
+		self:        voidptr(pst)
+		send_fn:     sync_can_send
+		recv_fn:     sync_can_recv
+		status_fn:   sync_can_status
+		supports_fd: false
+		name:        'sync-can'
+	}
+	mut bus := &Bus{}
+	bus_val := new_bus(BusConfig{
+		bitrate_bps: 500000
+		enable_fd:   false
+		clock:       clk_ref
+	}, prov) or {
+		unsafe { free(bus) }
+		return err
+	}
+	unsafe {
+		*bus = bus_val
+	}
+	defer {
+		bus.destroy()
+		unsafe { free(bus) }
+	}
+
+	mut w0 := &CanWorkerArgs{
+		bus:   bus
+		iters: 20
+	}
+	mut w1 := &CanWorkerArgs{
+		bus:   bus
+		iters: 20
+	}
+	mut w2 := &CanWorkerArgs{
+		bus:   bus
+		iters: 20
+	}
+	defer {
+		unsafe {
+			free(w0)
+			free(w1)
+			free(w2)
+		}
+	}
+	t0 := spawn can_concurrent_worker(w0)
+	t1 := spawn can_concurrent_worker(w1)
+	t2 := spawn can_concurrent_worker(w2)
+	t0.wait()
+	t1.wait()
+	t2.wait()
+
+	assert w0.ok && w1.ok && w2.ok
+	pmtx.lock()
+	s_cnt := pst.sent_count
+	r_cnt := pst.recv_count
+	pmtx.unlock()
+	assert s_cnt == 60
+	assert r_cnt == 60
 }

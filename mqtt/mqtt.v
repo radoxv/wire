@@ -849,14 +849,28 @@ pub fn (mut c Client) disconnect() ! {
 	}
 }
 
-// is_connected reports whether c currently holds an active session.
+// is_connected reports whether c currently holds an active session under lock.
 pub fn (c &Client) is_connected() bool {
-	return c.initialized && c.connected
+	if !c.initialized || c.mtx == unsafe { nil } {
+		return false
+	}
+	mut mtx := c.mtx
+	mtx.lock()
+	connected := c.connected
+	mtx.unlock()
+	return connected
 }
 
-// subscription_count returns the number of active subscriptions tracked by c.
+// subscription_count returns the number of active subscriptions tracked by c under lock.
 pub fn (c &Client) subscription_count() int {
-	return c.subscriptions.len
+	if !c.initialized || c.mtx == unsafe { nil } {
+		return 0
+	}
+	mut mtx := c.mtx
+	mtx.lock()
+	n := c.subscriptions.len
+	mtx.unlock()
+	return n
 }
 
 // destroy releases owned Client state idempotently under -gc none.

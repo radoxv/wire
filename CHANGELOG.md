@@ -4,10 +4,24 @@ All notable changes to `radoxv/wire` are documented in this file.
 
 ## [Unreleased]
 
+## 0.1.1
+
+- **`wire.mqtt`:** synchronize `Client.is_connected()` and `Client.subscription_count()`
+  under `Client.mtx` to fix data races with concurrent `connect`, `disconnect`,
+  `subscribe`, and `unsubscribe` calls.
+- **`wire.threadmesh`:** synchronize `Network.state()` under a dedicated
+  `Network.state_mtx` (separate from the lifecycle callback mutex `Network.mtx`)
+  to fix a data race with concurrent `attach` and `detach` transitions without
+  introducing re-entrancy deadlocks from provider callbacks.
 - **`wire.http` tests:** replace the racy `srv.active = 1` + `sleep(1ms)` shutdown
   grace test with deterministic barrier-synchronized tests exercising a real
   in-flight handler, simultaneous rejection of new requests, grace timeout, and
-  graceful drain completion.
+  graceful drain completion, with bounded monotonic watchdog timeouts on
+  synchronized wait helpers.
+- **TSan & CI:** add concurrent `spawn` TSan tests across representative
+  mutex-protected surfaces (`wire`, `wire.http`, `wire.rpc`, `wire.messaging`,
+  `wire.mqtt`, `wire.threadmesh`, and `wire.can`), add a fail-closed `make tsan`
+  target, and enable `run_tsan: true` in CI.
 
 ## 0.1.0
 

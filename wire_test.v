@@ -5,6 +5,7 @@ import base.context as bctx
 import base.errors
 import observe
 import security.capabilities
+import sync
 import tasks.resilience
 import time
 
@@ -89,7 +90,7 @@ fn make_strict_tls() TlsPolicy {
 
 fn test_wire_honest_tls_and_zero_values() {
 	assert !has_builtin_tls_stack()
-	assert version == '0.1.0'
+	assert version == '0.1.1'
 
 	if _ := (TlsPolicy{}).validate() {
 		assert false
@@ -751,4 +752,176 @@ fn test_wire_ipv6_literal_validation() ! {
 		assert errors.code_of(err) == err_invalid_uri
 		errors.destroy_error(err)
 	}
+}
+
+struct SyncMockTransport {
+mut:
+	mtx        &sync.Mutex = unsafe { nil }
+	send_calls int
+	recv_calls int
+}
+
+fn sync_mock_connect(self voidptr, mut ctx bctx.Context, ep &Endpoint, tls &TlsPolicy) ! {
+	_ = self
+	_ = ctx
+	_ = ep
+	_ = tls
+}
+
+fn sync_mock_send(self voidptr, mut ctx bctx.Context, frame &Frame) !int {
+	_ = ctx
+	mut st := unsafe { &SyncMockTransport(self) }
+	st.mtx.lock()
+	st.send_calls++
+	st.mtx.unlock()
+	return frame.payload.len + 12
+}
+
+fn sync_mock_recv(self voidptr, mut ctx bctx.Context, limits FrameLimits) !Frame {
+	_ = ctx
+	_ = limits
+	mut st := unsafe { &SyncMockTransport(self) }
+	st.mtx.lock()
+	st.recv_calls++
+	st.mtx.unlock()
+	mut payload := [u8(1), 2, 3, 4]
+	defer {
+		unsafe { payload.free() }
+	}
+	return new_frame(1, 0, 1, payload)
+}
+
+fn sync_mock_close(self voidptr) ! {
+	_ = self
+}
+
+struct ConnWorkerArgs {
+mut:
+	conn  &Connection = unsafe { nil }
+	iters int
+	ok    bool
+}
+
+fn conn_send_recv_worker(args &ConnWorkerArgs) {
+	mut a := unsafe { args }
+	mut root := bctx.background()
+	mut payload := [u8(0xaa), 0xbb]
+	defer {
+		unsafe { payload.free() }
+	}
+	for i := 0; i < a.iters; i++ {
+		mut frame := new_frame(1, 0, u64(i + 1), payload) or {
+			errors.destroy_error(err)
+			return
+		}
+		_ = a.conn.send(mut root, frame) or {
+			frame.destroy()
+			errors.destroy_error(err)
+			return
+		}
+		frame.destroy()
+		mut rx := a.conn.receive(mut root) or {
+			errors.destroy_error(err)
+			return
+		}
+		rx.destroy()
+		_ = a.conn.state()
+		_ = a.conn.frames_sent()
+		_ = a.conn.frames_received()
+	}
+	a.ok = true
+}
+
+fn test_wire_connection_concurrent_send_recv_tsan() ! {
+	mut mc := clock.new_manual_clock(clock.from_v_time(time.unix(1700000000), .manual)!, 1000)!
+	defer {
+		mc.destroy()
+	}
+	clk := observe.manual_clock_ref(mc)!
+	mut root := bctx.background()
+	schemes := ['https']
+	defer {
+		unsafe { (&array(&schemes)).free() }
+	}
+	mut ep := parse_endpoint('https://example.com/ws', schemes, 128)!
+	defer {
+		ep.destroy()
+	}
+	mut tmtx := &sync.Mutex{}
+	tmtx.init()
+	mut mock := &SyncMockTransport{
+		mtx: tmtx
+	}
+	defer {
+		tmtx.destroy()
+		unsafe {
+			free(tmtx)
+			free(mock)
+		}
+	}
+	provider := TransportProviderRef{
+		self:         voidptr(mock)
+		name:         'sync-mock'
+		supports_tls: true
+		connect_fn:   sync_mock_connect
+		send_fn:      sync_mock_send
+		recv_fn:      sync_mock_recv
+		close_fn:     sync_mock_close
+	}
+	mut conn := &Connection{}
+	conn_val := connect(mut root, SessionConfig{
+		endpoint:  ep
+		tls:       make_strict_tls()
+		limits:    FrameLimits{
+			max_frame_bytes:  64
+			max_header_bytes: 16
+		}
+		reconnect: ReconnectPolicy{
+			mode: .never
+		}
+		clock:     clk
+	}, provider) or {
+		unsafe { free(conn) }
+		return err
+	}
+	unsafe {
+		*conn = conn_val
+	}
+	defer {
+		conn.destroy()
+		unsafe { free(conn) }
+	}
+
+	mut w0 := &ConnWorkerArgs{
+		conn:  conn
+		iters: 20
+	}
+	mut w1 := &ConnWorkerArgs{
+		conn:  conn
+		iters: 20
+	}
+	mut w2 := &ConnWorkerArgs{
+		conn:  conn
+		iters: 20
+	}
+	defer {
+		unsafe {
+			free(w0)
+			free(w1)
+			free(w2)
+		}
+	}
+	t0 := spawn conn_send_recv_worker(w0)
+	t1 := spawn conn_send_recv_worker(w1)
+	t2 := spawn conn_send_recv_worker(w2)
+	t0.wait()
+	t1.wait()
+	t2.wait()
+
+	assert w0.ok && w1.ok && w2.ok
+	assert conn.state() == .connected
+	assert conn.frames_sent() == 60
+	assert conn.frames_received() == 60
+	conn.close()!
+	assert conn.state() == .closed
 }

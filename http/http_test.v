@@ -847,22 +847,30 @@ fn (mut b ShutdownBarrier) destroy() {
 	}
 }
 
+const http_test_watchdog_ns = u64(5_000_000_000)
+
 fn (mut b ShutdownBarrier) mark_entered() {
 	b.mtx.lock()
 	b.entered = true
 	b.mtx.unlock()
 }
 
-fn (mut b ShutdownBarrier) wait_entered() {
+fn (mut b ShutdownBarrier) wait_entered() bool {
+	start := time.sys_mono_now()
 	for {
 		b.mtx.lock()
 		done := b.entered
 		b.mtx.unlock()
 		if done {
-			return
+			return true
+		}
+		now := time.sys_mono_now()
+		if now >= start && (now - start) >= http_test_watchdog_ns {
+			return false
 		}
 		time.sleep(100 * time.microsecond)
 	}
+	return false
 }
 
 fn (mut b ShutdownBarrier) set_release() {
@@ -871,16 +879,37 @@ fn (mut b ShutdownBarrier) set_release() {
 	b.mtx.unlock()
 }
 
-fn (mut b ShutdownBarrier) wait_release() {
+fn (mut b ShutdownBarrier) wait_release() bool {
+	start := time.sys_mono_now()
 	for {
 		b.mtx.lock()
 		done := b.release
 		b.mtx.unlock()
 		if done {
-			return
+			return true
+		}
+		now := time.sys_mono_now()
+		if now >= start && (now - start) >= http_test_watchdog_ns {
+			return false
 		}
 		time.sleep(100 * time.microsecond)
 	}
+	return false
+}
+
+fn wait_shutting_down(mut srv Server) bool {
+	start := time.sys_mono_now()
+	for {
+		if srv.is_shutting_down() {
+			return true
+		}
+		now := time.sys_mono_now()
+		if now >= start && (now - start) >= http_test_watchdog_ns {
+			return false
+		}
+		time.sleep(100 * time.microsecond)
+	}
+	return false
 }
 
 fn (mut b ShutdownBarrier) is_shutdown_done() bool {
@@ -895,7 +924,9 @@ fn blocking_shutdown_handler(mut ctx bctx.Context, req &Request, user_data voidp
 	_ = req
 	mut b := unsafe { &ShutdownBarrier(user_data) }
 	b.mark_entered()
-	b.wait_release()
+	if !b.wait_release() {
+		return errors.new_literal(err_deadline_exceeded, .timeout, 'shutdown barrier wait_release watchdog expired')
+	}
 	mut body := 'done'.bytes()
 	defer {
 		unsafe { body.free() }
@@ -1010,8 +1041,16 @@ fn test_http_server_shutdown_grace_expiry() ! {
 		req:     slow_req
 		barrier: barrier
 	})
-	barrier.wait_entered()
-	assert srv.in_flight() == 1
+	if !barrier.wait_entered() {
+		barrier.set_release()
+		t_req.wait()
+		assert false
+	}
+	if srv.in_flight() != 1 {
+		barrier.set_release()
+		t_req.wait()
+		assert false
+	}
 
 	// Start shutdown() concurrently and wait until s.shutting_down is published under s.mtx,
 	// which happens strictly after shutdown() captures start_mono from the manual clock.
@@ -1019,8 +1058,12 @@ fn test_http_server_shutdown_grace_expiry() ! {
 		srv:     srv
 		barrier: barrier
 	})
-	for !srv.is_shutting_down() {
-		time.sleep(100 * time.microsecond)
+	if !wait_shutting_down(mut srv) {
+		mc.advance(2_000_000) or { errors.destroy_error(err) }
+		barrier.set_release()
+		t_sd.wait()
+		t_req.wait()
+		assert false
 	}
 
 	// While the original request is still in-flight and shutdown() is waiting, a simultaneous
@@ -1112,15 +1155,27 @@ fn test_http_server_shutdown_graceful_drain_rejects_new_requests() ! {
 		req:     slow_req
 		barrier: barrier
 	})
-	barrier.wait_entered()
-	assert srv.in_flight() == 1
+	if !barrier.wait_entered() {
+		barrier.set_release()
+		t_req.wait()
+		assert false
+	}
+	if srv.in_flight() != 1 {
+		barrier.set_release()
+		t_req.wait()
+		assert false
+	}
 
 	t_sd := spawn shutdown_wait_worker(ShutdownWorkerArgs{
 		srv:     srv
 		barrier: barrier
 	})
-	for !srv.is_shutting_down() {
-		time.sleep(100 * time.microsecond)
+	if !wait_shutting_down(mut srv) {
+		mc.advance(2_000_000) or { errors.destroy_error(err) }
+		barrier.set_release()
+		t_sd.wait()
+		t_req.wait()
+		assert false
 	}
 
 	mut root := bctx.background()
@@ -1207,4 +1262,218 @@ fn test_http_server_enforces_exact_max_concurrent_requests() ! {
 	assert resp.status_code == 200
 	assert probe.saw_overload
 	assert probe.overload_code == err_server_overloaded
+}
+
+struct ConcurrentHttpState {
+mut:
+	mtx   &sync.Mutex = unsafe { nil }
+	calls int
+}
+
+fn concurrent_http_handler(mut ctx bctx.Context, req &Request, user_data voidptr) !Response {
+	_ = ctx
+	_ = req
+	mut st := unsafe { &ConcurrentHttpState(user_data) }
+	st.mtx.lock()
+	st.calls++
+	st.mtx.unlock()
+	return new_response(200, []Header{}, []u8{}, make_http_limits())
+}
+
+fn concurrent_http_round_trip(self voidptr, mut ctx bctx.Context, req &Request, tls &wire.TlsPolicy, limits HttpLimits) !Response {
+	_ = ctx
+	_ = req
+	_ = tls
+	mut st := unsafe { &ConcurrentHttpState(self) }
+	st.mtx.lock()
+	st.calls++
+	st.mtx.unlock()
+	return new_response(200, []Header{}, []u8{}, limits)
+}
+
+fn concurrent_http_mw(mut ctx bctx.Context, mut req Request, user_data voidptr) ! {
+	_ = ctx
+	_ = user_data
+	req.with_header('X-Concurrent', '1')!
+}
+
+fn concurrent_http_mw2(mut ctx bctx.Context, mut req Request, user_data voidptr) ! {
+	_ = ctx
+	_ = user_data
+	req.with_header('X-Concurrent-2', '2')!
+}
+
+struct ConcurrentHttpWorkerArgs {
+mut:
+	srv    &Server = unsafe { nil }
+	client &Client = unsafe { nil }
+	iters  int
+	ok     bool
+}
+
+fn concurrent_http_worker(args &ConcurrentHttpWorkerArgs) {
+	mut a := unsafe { args }
+	limits := make_http_limits()
+	mut root := bctx.background()
+	mut req := new_request(.get, 'https://api.acme.test/ping', limits) or {
+		errors.destroy_error(err)
+		return
+	}
+	defer {
+		req.destroy()
+	}
+	for i := 0; i < a.iters; i++ {
+		_ = a.srv.in_flight()
+		_ = a.srv.is_shutting_down()
+		mut sresp := a.srv.dispatch(mut root, &req) or {
+			errors.destroy_error(err)
+			return
+		}
+		sresp.destroy()
+		mut cresp := a.client.send(mut root, &req) or {
+			errors.destroy_error(err)
+			return
+		}
+		cresp.destroy()
+	}
+	a.ok = true
+}
+
+fn test_http_server_and_client_concurrent_tsan() ! {
+	mut mc, clk := make_http_clock()!
+	defer {
+		mc.destroy()
+	}
+	limits := make_http_limits()
+	mut h_mtx := &sync.Mutex{}
+	h_mtx.init()
+	mut h_st := &ConcurrentHttpState{
+		mtx: h_mtx
+	}
+	defer {
+		h_mtx.destroy()
+		unsafe {
+			free(h_mtx)
+			free(h_st)
+		}
+	}
+	mut srv := &Server{}
+	srv_val := new_server(ServerConfig{
+		max_concurrent_requests: 8
+		max_routes:              8
+		limits:                  limits
+		shutdown_grace_ns:       1_000_000
+		clock:                   clk
+	}) or {
+		unsafe { free(srv) }
+		return err
+	}
+	unsafe {
+		*srv = srv_val
+	}
+	defer {
+		srv.destroy()
+		unsafe { free(srv) }
+	}
+	srv.handle(.get, '/ping', concurrent_http_handler, voidptr(h_st))!
+
+	mut t_mtx := &sync.Mutex{}
+	t_mtx.init()
+	mut t_st := &ConcurrentHttpState{
+		mtx: t_mtx
+	}
+	defer {
+		t_mtx.destroy()
+		unsafe {
+			free(t_mtx)
+			free(t_st)
+		}
+	}
+	tr := HttpTransportRef{
+		self:          voidptr(t_st)
+		round_trip_fn: concurrent_http_round_trip
+		supports_tls:  true
+		name:          'conc-http'
+	}
+	mut client := &Client{}
+	client_val := new_client(ClientConfig{
+		limits:          limits
+		tls:             wire.TlsPolicy{
+			mode:            .verify_strict
+			min_version:     .tls_1_3
+			verify_hostname: true
+			trust_store_id:  'roots'
+		}
+		redirect_policy: .forbid
+		retry_mode:      .disabled
+		plaintext:       .forbid_plaintext
+		max_middlewares: 4
+		clock:           clk
+	}, tr) or {
+		unsafe { free(client) }
+		return err
+	}
+	unsafe {
+		*client = client_val
+	}
+	defer {
+		client.destroy()
+		unsafe { free(client) }
+	}
+	client.use_middleware(concurrent_http_mw, unsafe { nil })!
+
+	mut w0 := &ConcurrentHttpWorkerArgs{
+		srv:    srv
+		client: client
+		iters:  24
+	}
+	mut w1 := &ConcurrentHttpWorkerArgs{
+		srv:    srv
+		client: client
+		iters:  24
+	}
+	mut w2 := &ConcurrentHttpWorkerArgs{
+		srv:    srv
+		client: client
+		iters:  24
+	}
+	defer {
+		unsafe {
+			free(w0)
+			free(w1)
+			free(w2)
+		}
+	}
+	t0 := spawn concurrent_http_worker(w0)
+	t1 := spawn concurrent_http_worker(w1)
+	t2 := spawn concurrent_http_worker(w2)
+	// Concurrently mutate Server.routes and Client.middlewares while dispatch/send workers run.
+	mut reg_ok := true
+	extra_paths := ['/extra1', '/extra2', '/extra3']
+	for p in extra_paths {
+		srv.handle(.get, p, concurrent_http_handler, voidptr(h_st)) or {
+			errors.destroy_error(err)
+			reg_ok = false
+		}
+	}
+	unsafe { (&array(&extra_paths)).free() }
+	client.use_middleware(concurrent_http_mw2, unsafe { nil }) or {
+		errors.destroy_error(err)
+		reg_ok = false
+	}
+	t0.wait()
+	t1.wait()
+	t2.wait()
+
+	assert reg_ok
+	assert w0.ok && w1.ok && w2.ok
+	assert srv.in_flight() == 0
+	h_mtx.lock()
+	srv_calls := h_st.calls
+	h_mtx.unlock()
+	t_mtx.lock()
+	cli_calls := t_st.calls
+	t_mtx.unlock()
+	assert srv_calls == 72
+	assert cli_calls == 72
 }
