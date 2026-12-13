@@ -4,6 +4,7 @@ import base.clock
 import base.context as bctx
 import base.errors
 import observe
+import sync
 import tasks.resilience
 import time
 import wire
@@ -817,51 +818,342 @@ fn test_http_redirect_303_and_cross_origin_strip_and_oversize_and_cl() {
 	}
 }
 
-fn advance_clock_worker(mc clock.ManualClock) {
-	mut m := mc
-	time.sleep(1 * time.millisecond)
-	if _ := m.advance(2_000_000) {
-	} else {
-		errors.destroy_error(err)
+struct ShutdownBarrier {
+mut:
+	mtx           &sync.Mutex = unsafe { nil }
+	entered       bool
+	release       bool
+	shutdown_done bool
+	shutdown_ok   bool
+	shutdown_code int
+	req_ok        bool
+	req_status    u16
+	req_err_code  int
+}
+
+fn new_shutdown_barrier() &ShutdownBarrier {
+	mut mtx := &sync.Mutex{}
+	mtx.init()
+	return &ShutdownBarrier{
+		mtx: mtx
 	}
 }
 
-fn test_http_server_shutdown_grace_expiry() {
-	mut mc, clk := make_http_clock() or {
-		errors.destroy_error(err)
-		assert false
-		return
+fn (mut b ShutdownBarrier) destroy() {
+	if b.mtx != unsafe { nil } {
+		b.mtx.destroy()
+		unsafe { free(b.mtx) }
+		b.mtx = unsafe { nil }
 	}
+}
+
+fn (mut b ShutdownBarrier) mark_entered() {
+	b.mtx.lock()
+	b.entered = true
+	b.mtx.unlock()
+}
+
+fn (mut b ShutdownBarrier) wait_entered() {
+	for {
+		b.mtx.lock()
+		done := b.entered
+		b.mtx.unlock()
+		if done {
+			return
+		}
+		time.sleep(100 * time.microsecond)
+	}
+}
+
+fn (mut b ShutdownBarrier) set_release() {
+	b.mtx.lock()
+	b.release = true
+	b.mtx.unlock()
+}
+
+fn (mut b ShutdownBarrier) wait_release() {
+	for {
+		b.mtx.lock()
+		done := b.release
+		b.mtx.unlock()
+		if done {
+			return
+		}
+		time.sleep(100 * time.microsecond)
+	}
+}
+
+fn (mut b ShutdownBarrier) is_shutdown_done() bool {
+	b.mtx.lock()
+	done := b.shutdown_done
+	b.mtx.unlock()
+	return done
+}
+
+fn blocking_shutdown_handler(mut ctx bctx.Context, req &Request, user_data voidptr) !Response {
+	_ = ctx
+	_ = req
+	mut b := unsafe { &ShutdownBarrier(user_data) }
+	b.mark_entered()
+	b.wait_release()
+	mut body := 'done'.bytes()
+	defer {
+		unsafe { body.free() }
+	}
+	return new_response(200, []Header{}, body, make_http_limits())
+}
+
+struct ShutdownDispatchArgs {
+	srv     &Server
+	req     &Request
+	barrier &ShutdownBarrier
+}
+
+fn inflight_dispatch_worker(args ShutdownDispatchArgs) {
+	mut srv := unsafe { args.srv }
+	mut b := unsafe { args.barrier }
+	mut ctx := bctx.background()
+	if mut resp := srv.dispatch(mut ctx, args.req) {
+		status := resp.status_code
+		resp.destroy()
+		b.mtx.lock()
+		b.req_ok = true
+		b.req_status = status
+		b.mtx.unlock()
+	} else {
+		code := errors.code_of(err)
+		errors.destroy_error(err)
+		b.mtx.lock()
+		b.req_ok = false
+		b.req_err_code = code
+		b.mtx.unlock()
+	}
+}
+
+struct ShutdownWorkerArgs {
+	srv     &Server
+	barrier &ShutdownBarrier
+}
+
+fn shutdown_wait_worker(args ShutdownWorkerArgs) {
+	mut srv := unsafe { args.srv }
+	mut b := unsafe { args.barrier }
+	mut ctx := bctx.background()
+	if _ := srv.shutdown(mut ctx) {
+		b.mtx.lock()
+		b.shutdown_done = true
+		b.shutdown_ok = true
+		b.shutdown_code = 0
+		b.mtx.unlock()
+	} else {
+		code := errors.code_of(err)
+		errors.destroy_error(err)
+		b.mtx.lock()
+		b.shutdown_done = true
+		b.shutdown_ok = false
+		b.shutdown_code = code
+		b.mtx.unlock()
+	}
+}
+
+fn test_http_server_shutdown_grace_expiry() ! {
+	mut mc, clk := make_http_clock()!
 	defer {
 		mc.destroy()
 	}
 	limits := make_http_limits()
-	mut srv := new_server(ServerConfig{
+	mut srv := &Server{}
+	srv_val := new_server(ServerConfig{
 		max_concurrent_requests: 2
 		max_routes:              2
 		limits:                  limits
 		shutdown_grace_ns:       1_000_000
 		clock:                   clk
-	})!
+	}) or {
+		unsafe { free(srv) }
+		return err
+	}
+	unsafe {
+		*srv = srv_val
+	}
 	defer {
 		srv.destroy()
+		unsafe { free(srv) }
 	}
-	srv.mtx.lock()
-	srv.active = 1
-	srv.mtx.unlock()
-	t := spawn advance_clock_worker(mc)
+	mut barrier := new_shutdown_barrier()
+	defer {
+		barrier.destroy()
+		unsafe { free(barrier) }
+	}
+	srv.handle(.get, '/slow', blocking_shutdown_handler, voidptr(barrier))!
+
+	mut slow_req := &Request{}
+	slow_req_val := new_request(.get, 'https://api.acme.test/slow', limits) or {
+		unsafe { free(slow_req) }
+		return err
+	}
+	unsafe {
+		*slow_req = slow_req_val
+	}
+	defer {
+		slow_req.destroy()
+		unsafe { free(slow_req) }
+	}
+	mut new_req := new_request(.get, 'https://api.acme.test/slow', limits)!
+	defer {
+		new_req.destroy()
+	}
+
+	// Start a real in-flight request and wait deterministically until the handler is executing.
+	t_req := spawn inflight_dispatch_worker(ShutdownDispatchArgs{
+		srv:     srv
+		req:     slow_req
+		barrier: barrier
+	})
+	barrier.wait_entered()
+	assert srv.in_flight() == 1
+
+	// Start shutdown() concurrently and wait until s.shutting_down is published under s.mtx,
+	// which happens strictly after shutdown() captures start_mono from the manual clock.
+	t_sd := spawn shutdown_wait_worker(ShutdownWorkerArgs{
+		srv:     srv
+		barrier: barrier
+	})
+	for !srv.is_shutting_down() {
+		time.sleep(100 * time.microsecond)
+	}
+
+	// While the original request is still in-flight and shutdown() is waiting, a simultaneous
+	// new request must be rejected immediately with err_server_shutting_down.
 	mut root := bctx.background()
-	if _ := srv.shutdown(mut root) {
-		t.wait()
-		assert false
+	mut rejected_code := 0
+	if mut resp := srv.dispatch(mut root, &new_req) {
+		resp.destroy()
 	} else {
-		assert errors.code_of(err) == err_deadline_exceeded
+		rejected_code = errors.code_of(err)
 		errors.destroy_error(err)
 	}
-	t.wait()
-	srv.mtx.lock()
-	srv.active = 0
-	srv.mtx.unlock()
+	still_waiting := !barrier.is_shutdown_done()
+
+	// Advance manual clock strictly past shutdown_grace_ns after start_mono is captured.
+	adv_ok := if _ := mc.advance(2_000_000) {
+		true
+	} else {
+		errors.destroy_error(err)
+		false
+	}
+	t_sd.wait()
+
+	// Unblock and drain the real in-flight handler cleanly before assertions/teardown.
+	barrier.set_release()
+	t_req.wait()
+
+	assert rejected_code == err_server_shutting_down
+	assert still_waiting
+	assert adv_ok
+	assert barrier.shutdown_done
+	assert !barrier.shutdown_ok
+	assert barrier.shutdown_code == err_deadline_exceeded
+	assert barrier.req_ok
+	assert barrier.req_status == 200
+	assert srv.in_flight() == 0
+}
+
+fn test_http_server_shutdown_graceful_drain_rejects_new_requests() ! {
+	mut mc, clk := make_http_clock()!
+	defer {
+		mc.destroy()
+	}
+	limits := make_http_limits()
+	mut srv := &Server{}
+	srv_val := new_server(ServerConfig{
+		max_concurrent_requests: 2
+		max_routes:              2
+		limits:                  limits
+		shutdown_grace_ns:       1_000_000
+		clock:                   clk
+	}) or {
+		unsafe { free(srv) }
+		return err
+	}
+	unsafe {
+		*srv = srv_val
+	}
+	defer {
+		srv.destroy()
+		unsafe { free(srv) }
+	}
+	mut barrier := new_shutdown_barrier()
+	defer {
+		barrier.destroy()
+		unsafe { free(barrier) }
+	}
+	srv.handle(.get, '/slow', blocking_shutdown_handler, voidptr(barrier))!
+
+	mut slow_req := &Request{}
+	slow_req_val := new_request(.get, 'https://api.acme.test/slow', limits) or {
+		unsafe { free(slow_req) }
+		return err
+	}
+	unsafe {
+		*slow_req = slow_req_val
+	}
+	defer {
+		slow_req.destroy()
+		unsafe { free(slow_req) }
+	}
+	mut new_req := new_request(.get, 'https://api.acme.test/slow', limits)!
+	defer {
+		new_req.destroy()
+	}
+
+	t_req := spawn inflight_dispatch_worker(ShutdownDispatchArgs{
+		srv:     srv
+		req:     slow_req
+		barrier: barrier
+	})
+	barrier.wait_entered()
+	assert srv.in_flight() == 1
+
+	t_sd := spawn shutdown_wait_worker(ShutdownWorkerArgs{
+		srv:     srv
+		barrier: barrier
+	})
+	for !srv.is_shutting_down() {
+		time.sleep(100 * time.microsecond)
+	}
+
+	mut root := bctx.background()
+	mut rejected_code := 0
+	if mut resp := srv.dispatch(mut root, &new_req) {
+		resp.destroy()
+	} else {
+		rejected_code = errors.code_of(err)
+		errors.destroy_error(err)
+	}
+
+	// Advancing within grace must keep shutdown waiting until the in-flight request completes.
+	adv_ok := if _ := mc.advance(500_000) {
+		true
+	} else {
+		errors.destroy_error(err)
+		false
+	}
+	still_waiting := !barrier.is_shutdown_done()
+
+	barrier.set_release()
+	t_req.wait()
+	t_sd.wait()
+
+	assert rejected_code == err_server_shutting_down
+	assert adv_ok
+	assert still_waiting
+	assert barrier.shutdown_done
+	assert barrier.shutdown_ok
+	assert barrier.shutdown_code == 0
+	assert barrier.req_ok
+	assert barrier.req_status == 200
+	assert srv.in_flight() == 0
 }
 
 struct OverloadProbe {

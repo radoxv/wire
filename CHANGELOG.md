@@ -4,7 +4,10 @@ All notable changes to `radoxv/wire` are documented in this file.
 
 ## [Unreleased]
 
-- No unreleased changes since `0.1.0`.
+- **`wire.http` tests:** replace the racy `srv.active = 1` + `sleep(1ms)` shutdown
+  grace test with deterministic barrier-synchronized tests exercising a real
+  in-flight handler, simultaneous rejection of new requests, grace timeout, and
+  graceful drain completion.
 
 ## 0.1.0
 
