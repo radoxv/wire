@@ -392,9 +392,12 @@ fn test_can_reentrant_status_in_provider_callback() ! {
 	}
 	clk_ref := observe.manual_clock_ref(mc)!
 
-	mut prov_state := ReentrantCanProvider{}
+	mut prov_state := &ReentrantCanProvider{}
+	defer {
+		unsafe { free(prov_state) }
+	}
 	prov := CanProviderRef{
-		self:      &prov_state
+		self:      prov_state
 		send_fn:   reentrant_can_send
 		recv_fn:   reentrant_can_recv
 		status_fn: reentrant_can_status
