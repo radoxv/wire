@@ -1,69 +1,26 @@
 # wire
 
-[![CI](https://github.com/radoxv/wire/actions/workflows/ci.yml/badge.svg)](https://github.com/radoxv/wire/actions/workflows/ci.yml)
-[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
-[![16 modules](https://img.shields.io/badge/modules-16-2ea44f.svg)](#modules)
-[![GitHub Sponsors](https://img.shields.io/badge/Sponsor-rad--ox-ea4aaa?logo=githubsponsors)](https://github.com/sponsors/rad-ox)
+[![CI](https://img.shields.io/github/actions/workflow/status/radoxv/wire/ci.yml?branch=main&label=CI&style=flat-square)](https://github.com/radoxv/wire/actions/workflows/ci.yml)
+![V 0.5.3](https://img.shields.io/badge/V-0.5.3-5D87BF?style=flat-square)
+[![License: MIT](https://img.shields.io/badge/license-MIT-455A64?style=flat-square)](LICENSE)
+[![Sponsor](https://img.shields.io/badge/sponsor-rad--ox-EA4AAA?style=flat-square&logo=githubsponsors)](https://github.com/sponsors/rad-ox)
 
-Explicit-policy protocol and transport adapter library for **V**: uniform
-framing, endpoint parsing, session lifecycle, and TLS verification policy
-(`wire` — V6 surface `net.protocols`), HTTP client/server/middleware/streaming,
-schema-first RPC, pub/sub and durable-queue messaging, MQTT 5, CoAP (RFC 7252 /
-RFC 7641), BLE GATT/advertisements, Thread IP mesh, Matter application
-interoperability, LoRaWAN regional duty-cycle accounting, Modbus RTU/TCP,
-OPC UA, CAN / CAN FD / CANopen, OMG DDS, mDNS/DNS-SD discovery, and NTP/PTP
-time synchronization.
+Networking and industrial protocol adapters for V: framing and TLS policies,
+HTTP, RPC, messaging, MQTT 5, CoAP, BLE, Thread, Matter, LoRaWAN, Modbus,
+OPC UA, CAN, OMG DDS, mDNS/DNS-SD discovery, and NTP/PTP time sync.
 
-- **Mechanism strictly separated from policy:** zero values and `.unset` enum
-  discriminants fail closed across every configuration, frame limit, TLS policy,
-  redirect/retry policy, QoS setting, duty-cycle window, and trust policy.
-  Rejected calls never partially mutate state or caller `dst` buffers.
-- **Independent adapters & zero `vlib/net` shadowing:** the repository is named
-  `wire` (replacing logical surface family `net`) and keeps transport, codec,
-  session lifecycle, and security policy distinct behind explicit
-  `*ProviderRef` / `*TransportRef` vtables—no monolithic networking framework
-  and zero top-level collisions with `vlib`.
-- **Honest protocol & security boundaries:**
-  - `wire` delegates socket and TLS handshakes to audited `TransportProviderRef`
-    implementations (`has_builtin_tls_stack() == false`).
-  - `wire.http` prohibits `https -> http` redirect downgrade, rejects header
-    injection/smuggling, and delegates raw socket I/O (`has_builtin_socket_server() == false`).
-  - `wire.messaging` and `wire.mqtt` separate wire delivery from application
-    side-effects (`guarantees_exactly_once_effects() == false`,
-    `qos_2_guarantees_exactly_once_effects() == false`).
-  - `wire.ble` never treats rotating BLE addresses as stable identity
-    (`assumes_stable_address() == false`) and marks all advertisement payloads
-    untrusted.
-  - `wire.threadmesh` wraps certifiable mesh stacks without reimplementing routing
-    (`implements_mesh_routing() == false`); `DatasetRef` never exposes raw
-    network keys (`exposes_raw_key_material() == false`). Named `threadmesh`
-    (not `thread`) to avoid collisions with V's built-in `thread` keyword in
-    module-qualified type syntax.
-  - `wire.lorawan` enforces regional ppm duty-cycle ceilings and replay
-    protection while keeping session keys opaque
-    (`exposes_raw_session_keys() == false`).
-  - `wire.modbus` explicitly discloses that Modbus lacks protocol-level
-    authentication (`has_protocol_authentication() == false`).
-  - `wire.can` enforces ISO 11898-1 frame/DLC/error-state rules while explicitly
-    disclaiming safety certification (`is_safety_certified() == false`).
-  - `wire.discovery` marks every mDNS/DNS-SD endpoint `.unverified_hint`
-    (`authenticates_identity() == false`).
-  - `wire.timesync` keeps civil wall-clock epochs (`wall_utc` / `tai_ptp`)
-    strictly separated from local monotonic clocks for elapsed/holdover math.
-- **Dual memory mode (GC default & `-gc none`):** designed and gated for **0
-  leaks** under Linux GCC ASan/LSan/UBSan (`make lsan` and `make ext-probe`)
-  and **0 diagnostics** under `vlint` (`make lint`).
-- **Strictly acyclic Phase-05 DAG:** runtime dependencies are limited
-  exclusively to lower-layer V6 repositories declared in [`v.mod`](v.mod) and
-  pinned in [`.github/workflows/ci.yml`](.github/workflows/ci.yml) `v_deps`,
-  audited by [`tools/check_imports.py`](tools/check_imports.py).
+- **Decoupled adapters:** keeps framing, protocol state, session lifecycle, and security policy separate behind `*ProviderRef`/`*TransportRef` vtables, with no `vlib/net` shadowing.
+- **Explicit limits & fail-closed parsing:** frame bounds, redirect rules, QoS settings, and duty-cycle windows are required up front; rejected calls leave state and caller buffers untouched.
+- **GC and `-gc none`:** owning types clean up via idempotent `destroy()`; Linux CI checks 0 leaks under ASan/LSan/UBSan.
 
 ## Installation
 
-Toolchain and analyzer baselines are pinned in [`.v-version`](.v-version),
-[`tools/v-commit`](tools/v-commit), [`vlint.toml`](vlint.toml), and
-[`.github/workflows/ci.yml`](.github/workflows/ci.yml). Add `radoxv/wire` and
-its direct dependencies to your `v.mod`:
+Install into `VMODULES` (`v install https://github.com/radoxv/wire`), or declare
+direct dependencies in `v.mod` (exact tested refs including transitive deps
+live in [`.github/workflows/ci.yml`](.github/workflows/ci.yml)):
+
+<details>
+<summary><code>v.mod</code> dependencies (10 entries)</summary>
 
 ```v
 Module {
@@ -84,75 +41,24 @@ Module {
 }
 ```
 
+</details>
+
 ## Quick Start
 
-Parse a strict endpoint URI, round-trip a CRC32C-verified wire frame, match an
-MQTT 5.0 topic filter with `$SYS` isolation, verify a Modbus RTU frame, check
-OMG DDS RxO QoS compatibility, and compute an exact NTP 4-timestamp clock
-offset under `-gc none`.
+Match an MQTT 5 topic filter with `$SYS` isolation, check DDS RxO QoS
+compatibility, and compute an NTP 4-timestamp clock offset:
 
 ```v
 module main
 
-import codec
-import wire
+import base.errors
 import wire.dds
-import wire.modbus
 import wire.mqtt
 import wire.timesync
 
-fn check_framing() ! {
-	schemes := ['https', 'mqtts']
-	defer {
-		unsafe { (&array(&schemes)).free() }
-	}
-	mut ep := wire.parse_endpoint('mqtts://broker.acme.test:8883/telemetry', schemes, 256)!
-	defer {
-		ep.destroy()
-	}
-	assert ep.is_secure_scheme()
-
-	limits := wire.FrameLimits{
-		max_frame_bytes:  256
-		max_header_bytes: 64
-	}
-	payload := [u8(0xde), 0xad, 0xbe, 0xef]
-	defer {
-		unsafe { payload.free() }
-	}
-	mut buf := []u8{len: 128}
-	defer {
-		unsafe { buf.free() }
-	}
-	n := wire.encode_wire_frame_into(wire.Frame{
-		kind:     1
-		flags:    0
-		sequence: 42
-		payload:  payload
-	}, mut buf, .crc32c, limits)!
-	mut decoded, _ := wire.decode_wire_frame(buf[..n], .crc32c, limits)!
-	defer {
-		decoded.destroy()
-	}
-	assert decoded.sequence == 42
-	_ = codec.ChecksumPolicy.crc32c
-}
-
-fn check_protocols() ! {
+fn run() ! {
 	assert mqtt.topic_matches('sensors/+/temp', 'sensors/bay1/temp')!
 	assert !mqtt.topic_matches('#', '\$SYS/broker/load')!
-
-	pdu := [u8(0x03), 0x00, 0x0a, 0x00, 0x02]
-	defer {
-		unsafe { pdu.free() }
-	}
-	mut rtu := []u8{len: 16}
-	defer {
-		unsafe { rtu.free() }
-	}
-	rtu_len := modbus.encode_rtu_frame_into(1, pdu, mut rtu)!
-	unit_id, view := modbus.decode_rtu_frame(rtu[..rtu_len])!
-	assert unit_id == 1 && view.len == 5
 
 	offered := dds.Qos{
 		reliability:   .reliable
@@ -171,9 +77,7 @@ fn check_protocols() ! {
 		max_samples:   16
 	}
 	assert dds.is_rxo_compatible(offered, requested)!
-}
 
-fn check_timesync() ! {
 	sample := timesync.TimeSample{
 		protocol:           .ntp_v4
 		domain:             .wall_utc
@@ -190,63 +94,91 @@ fn check_timesync() ! {
 	assert off.offset_ns == 0 && off.rtt_ns == 10_000_000
 }
 
-fn run() ! {
-	check_framing()!
-	check_protocols()!
-	check_timesync()!
-}
-
 fn main() {
-	run() or { panic(err) }
+	run() or {
+		errors.destroy_error(err)
+		eprintln('wire quick start failed')
+		exit(1)
+	}
 }
 ```
 
-Run the bundled end-to-end example with
-`V_C_ERROR_BUG_REPORT_DISABLED=1 make test`.
+See [`examples/basic/main.v`](examples/basic/main.v) for URI parsing, CRC32C
+framing, and Modbus RTU round-trips (verified leak-free under `-gc none` with
+`make lsan`).
 
 ## Modules
 
-| Module | V6 Surface | Error Range | Specification |
-| --- | --- | --- | --- |
-| `wire` | `net.protocols` (P1) | `130000..130099` | [`docs/modules/wire.md`](docs/modules/wire.md) |
-| `wire.http` | `http` (P1) | `130100..130199` | [`docs/modules/http.md`](docs/modules/http.md) |
-| `wire.rpc` | `rpc` (P2) | `130200..130299` | [`docs/modules/rpc.md`](docs/modules/rpc.md) |
-| `wire.messaging` | `messaging` (P1) | `130300..130399` | [`docs/modules/messaging.md`](docs/modules/messaging.md) |
-| `wire.mqtt` | `net.mqtt` (P1) | `130400..130499` | [`docs/modules/mqtt.md`](docs/modules/mqtt.md) |
-| `wire.coap` | `net.coap` (P2) | `130500..130599` | [`docs/modules/coap.md`](docs/modules/coap.md) |
-| `wire.ble` | `net.ble` (P2) | `130600..130699` | [`docs/modules/ble.md`](docs/modules/ble.md) |
-| `wire.threadmesh` | `net.thread` (P2) | `130700..130799` | [`docs/modules/threadmesh.md`](docs/modules/threadmesh.md) |
-| `wire.matter` | `net.matter` (P2) | `130800..130899` | [`docs/modules/matter.md`](docs/modules/matter.md) |
-| `wire.lorawan` | `net.lorawan` (P2) | `130900..130999` | [`docs/modules/lorawan.md`](docs/modules/lorawan.md) |
-| `wire.modbus` | `net.modbus` (P2) | `131000..131099` | [`docs/modules/modbus.md`](docs/modules/modbus.md) |
-| `wire.opcua` | `net.opcua` (P2) | `131100..131199` | [`docs/modules/opcua.md`](docs/modules/opcua.md) |
-| `wire.can` | `net.can` (P2) | `131200..131299` | [`docs/modules/can.md`](docs/modules/can.md) |
-| `wire.dds` | `net.dds` (P2) | `131300..131399` | [`docs/modules/dds.md`](docs/modules/dds.md) |
-| `wire.discovery` | `net.discovery` (P2) | `131400..131499` | [`docs/modules/discovery.md`](docs/modules/discovery.md) |
-| `wire.timesync` | `net.timesync` (P1) | `131500..131599` | [`docs/modules/timesync.md`](docs/modules/timesync.md) |
+`wire.threadmesh` avoids colliding with V's `thread` keyword in qualified type
+syntax.
+
+<details open>
+<summary><strong>Core Framing, Web &amp; Messaging</strong> (6 modules)</summary>
+
+| Module | Import | Summary |
+| :--- | :--- | :--- |
+| [Wire](docs/modules/wire.md) | `import wire` | Endpoint parsing, CRC32C wire framing, session lifecycle, TLS policy |
+| [HTTP](docs/modules/http.md) | `import wire.http` | HTTP client/server/middleware/streaming adapters with downgrade and smuggling guards |
+| [RPC](docs/modules/rpc.md) | `import wire.rpc` | Schema-first RPC framing, deadlines, and status codes |
+| [Messaging](docs/modules/messaging.md) | `import wire.messaging` | Pub/sub and durable-queue delivery adapters |
+| [MQTT](docs/modules/mqtt.md) | `import wire.mqtt` | MQTT 5 topic matching, packet framing, QoS, and `$SYS` isolation |
+| [CoAP](docs/modules/coap.md) | `import wire.coap` | RFC 7252 / RFC 7641 CoAP message and observe adapters |
+
+</details>
+
+<details>
+<summary><strong>Wireless, Mesh, Industrial, Discovery &amp; Time</strong> (10 modules)</summary>
+
+| Module | Import | Summary |
+| :--- | :--- | :--- |
+| [BLE](docs/modules/ble.md) | `import wire.ble` | GATT and untrusted advertisement parsing with rotating-address hygiene |
+| [Thread Mesh](docs/modules/threadmesh.md) | `import wire.threadmesh` | Thread dataset/mesh stack wrappers with opaque network keys |
+| [Matter](docs/modules/matter.md) | `import wire.matter` | Matter cluster and fabric interoperability adapters |
+| [LoRaWAN](docs/modules/lorawan.md) | `import wire.lorawan` | Regional ppm duty-cycle accounting, replay protection, opaque session keys |
+| [Modbus](docs/modules/modbus.md) | `import wire.modbus` | Modbus RTU/TCP framing and register bounds checks |
+| [OPC UA](docs/modules/opcua.md) | `import wire.opcua` | OPC UA session, node, and security policy adapters |
+| [CAN](docs/modules/can.md) | `import wire.can` | ISO 11898-1 CAN / CAN FD / CANopen frame validation |
+| [DDS](docs/modules/dds.md) | `import wire.dds` | OMG DDS RxO QoS compatibility and topic adapters |
+| [Discovery](docs/modules/discovery.md) | `import wire.discovery` | mDNS/DNS-SD service hints tagged `.unverified_hint` |
+| [TimeSync](docs/modules/timesync.md) | `import wire.timesync` | NTP/PTP offset math separating wall epochs (`wall_utc`/`tai_ptp`) from monotonic holdover |
+
+</details>
+
+## Scope & Limits
+
+- **No bundled TLS or socket server:** `wire` and `wire.http` delegate raw sockets and TLS handshakes to caller-provided `TransportProviderRef` implementations; `wire.threadmesh` wraps external mesh stacks rather than implementing routing.
+- **Wire QoS is not application idempotency:** `wire.messaging` and `wire.mqtt` (including QoS 2) do not guarantee exactly-once application side effects.
+- **Unauthenticated protocol realities:** Modbus has no protocol-level auth, mDNS/DNS-SD entries are unverified hints, BLE addresses rotate and are never stable identity, and `wire.can` is not safety-certified.
 
 ## Documentation
 
-- [Architecture & Import DAG](docs/architecture.md) and [API Design Standard](docs/api-design.md)
-- [Ownership, Lifetime (`-gc none`) & Error Atomicity](docs/ownership-lifetime.md)
-- [Mathematical Laws & Independent Oracles](docs/laws.md)
-- [Behavioural Contract (DRIFT)](docs/contract.md), [Testing Strategy](docs/testing.md), and [Evidence & Reproducibility](docs/evidence.md)
-- [Governance](docs/governance.md), [Release Checklist](docs/release.md), and [Changelog](CHANGELOG.md)
+- [Architecture & Import DAG](docs/architecture.md) · [API Design](docs/api-design.md) · [Ownership & Lifetime (`-gc none`)](docs/ownership-lifetime.md)
+- [Mathematical Laws](docs/laws.md) · [Behaviour Contracts (DRIFT)](docs/contract.md) · [Testing](docs/testing.md)
+- [Governance](docs/governance.md) · [Evidence](docs/evidence.md) · [Release Checklist](docs/release.md) · [Changelog](CHANGELOG.md)
 
 ## Verification & Development
 
-All behavioural contracts live under `.drift/contracts/` (16 contracts / 144 cases
-verified via `make drift-check` and `make drift-gate`). Run the full local
-pre-flight with:
+Pins live in [`.v-version`](.v-version), [`tools/v-commit`](tools/v-commit),
+[`vlint.toml`](vlint.toml), [`tools/drift/cli-version`](tools/drift/cli-version),
+and [`.github/workflows/ci.yml`](.github/workflows/ci.yml) (16 contracts / 144
+cases, all owner-approved).
 
 ```sh
-V_C_ERROR_BUG_REPORT_DISABLED=1 make check
+V_C_ERROR_BUG_REPORT_DISABLED=1 make check   # full local verification gate
+make package                                  # reproducible source archive and SHA256SUMS in .build/dist
 ```
 
-Individual gates: `make check-imports`, `make check-docs`, `make ext-probe`,
-`make fmt`, `make vet`, `make test`, `make lsan`, `make lint`,
-`make bridge-provenance`, `make drift-check`, `make drift-gate`, and
-`make package`.
+<details>
+<summary>Individual verification targets</summary>
+
+`make check-imports`, `make check-docs`, `make ext-probe`, `make fmt`, `make vet`, `make test`, `make lsan`, `make lint`, `make bridge-provenance`, `make drift-check`, and `make drift-gate`.
+
+</details>
+
+Shared CI in [`radoxv/.github`](https://github.com/radoxv/.github) runs docs
+checks, native Linux/Windows tests, Linux ASan/LSan/UBSan checks, `vlint`, and
+DRIFT schema validation. The mutation-backed DRIFT gate runs locally and on
+protected releases.
 
 ## Community & Support
 
@@ -256,4 +188,4 @@ Individual gates: `make check-imports`, `make check-docs`, `make ext-probe`,
 
 ## License
 
-MIT License ([`LICENSE`](LICENSE)).
+MIT — see [`LICENSE`](LICENSE).
