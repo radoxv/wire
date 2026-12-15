@@ -165,7 +165,7 @@ syntax.
 
 Pins live in [`.v-version`](.v-version), [`tools/v-commit`](tools/v-commit),
 [`vlint.toml`](vlint.toml), [`tools/drift/cli-version`](tools/drift/cli-version),
-and [`.github/workflows/ci.yml`](.github/workflows/ci.yml) (16 contracts / 144
+and [`.github/workflows/ci.yml`](.github/workflows/ci.yml) (16 contracts / 152
 cases, all owner-approved).
 
 ```sh

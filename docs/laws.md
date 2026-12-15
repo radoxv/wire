@@ -43,9 +43,16 @@ that never duplicate internal production predicates.
 - **MQTT 5.0 Variable Byte Integer Bijection:** for all values in
   `0..268_435_455`, `decode_vbi(encode_vbi_into(v)) == (v, n)` and non-canonical
   overlong encodings (trailing `0x00` continuation) are rejected.
-- **MQTT 5.0 §4.7 Topic Matching & `$` Isolation Law:** independent level-by-level
-  reference matcher confirms `+`/`#` semantics and guarantees `#` and `+/...`
-  never match `$`-prefixed system topics.
+- **MQTT 5.0 §3.3 PUBLISH Wire-Size Differential Law:** `publish_wire_size` and
+  `validate_inbound_fixed_header` match an independent full MQTT 5.0 PUBLISH
+  byte encoder byte-for-byte across QoS 0/1/2, all 8 §3.3.2.3 PUBLISH
+  properties, Topic Alias (`T = 0` + 3-byte property), and VBI thresholds
+  `127/128`, `16_383/16_384`, `2_097_151/2_097_152`, and `268_435_455`, with
+  exact-fit `max_packet_size == N` accepted and `N - 1` rejected (`130406`).
+- **MQTT 5.0 §4.7 & §4.8.2 Topic Matching, `$share/` Parsing & `$` Isolation Law:**
+  independent level-by-level reference matcher confirms `+`/`#` semantics,
+  validates `$share/{ShareName}/{filter}` syntax, and guarantees `#` and `+/...`
+  (both standalone and inside `$share/`) never match `$`-prefixed system topics.
 
 ## 6. `wire.coap`
 

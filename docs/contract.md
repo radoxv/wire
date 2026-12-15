@@ -8,9 +8,9 @@ contracts.
 ## Contract Coverage (16 Contracts)
 
 Each of the 16 modules has a dedicated contract bound via `bind.code`, with
-`scope.indirect = "none"` and 9 high-signal positive, negative, boundary,
-protocol-law, security-boundary, and error-atomicity cases per contract (144
-cases total):
+`scope.indirect = "none"` and high-signal positive, negative, boundary,
+protocol-law, security-boundary, and error-atomicity cases (152 cases total:
+17 in `wire-mqtt.toml` and 9 in each of the other 15 contracts):
 
 - `wire-core.toml` (`wire.v`)
 - `wire-http.toml` (`http/*.v`)

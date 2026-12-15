@@ -54,6 +54,29 @@ fn demo_mqtt() ! {
 	assert !sys_matched
 }
 
+fn demo_mqtt_publish_and_shared() ! {
+	mut sf := mqtt.parse_shared_filter(r'$share/workers/sensors/+', 128)!
+	defer {
+		sf.destroy()
+	}
+	assert sf.matches_topic('sensors/bay1')
+	assert !sf.matches_topic(r'$SYS/broker/load')
+	p := [u8(0x01), 0x02, 0x03]
+	defer {
+		unsafe { (&array(&p)).free() }
+	}
+	mut msg := mqtt.new_message('sensors/bay1/temp', p, .at_least_once_1, false, false,
+		1, '')!
+	defer {
+		msg.destroy()
+	}
+	props := mqtt.PublishProperties{
+		payload_format: .utf8_text
+	}
+	sz := mqtt.publish_wire_size(&msg, &props)!
+	assert sz.remaining_bytes == 27 && sz.total_bytes == 29
+}
+
 fn demo_coap() ! {
 	coap_limits := coap.CoapLimits{
 		max_payload_bytes: 128
@@ -162,6 +185,7 @@ fn demo_timesync() ! {
 fn run() ! {
 	demo_core_framing()!
 	demo_mqtt()!
+	demo_mqtt_publish_and_shared()!
 	demo_coap()!
 	demo_modbus()!
 	demo_can()!
