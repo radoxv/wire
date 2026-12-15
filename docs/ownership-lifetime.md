@@ -49,7 +49,7 @@ and is designed and gated for **0 leaks** under Linux GCC ASan/LSan/UBSan
 | `wire.http` | `Header`, `Request`, `Response`, `Client`, `Server` |
 | `wire.rpc` | `MethodSpec`, `CallRequest`, `CallReply`, `Client`, `Server`, `Stream`, `StreamMessage` |
 | `wire.messaging` | `Message`, `Broker`, `Publisher`, `Subscription` |
-| `wire.mqtt` | `Message`, `Subscription`, `Client` |
+| `wire.mqtt` | `Message`, `Subscription`, `SharedFilter`, `Client` |
 | `wire.coap` | `CoapOption`, `Packet`, `Request`, `Response`, `ObserveHandle`, `Client` |
 | `wire.ble` | `AdField`, `Service`, `Characteristic`, `Adapter` |
 | `wire.threadmesh` | `DatasetRef`, `Network` |
@@ -65,7 +65,8 @@ and is designed and gated for **0 leaks** under Linux GCC ASan/LSan/UBSan
 ### Pure Value Types (0 Heap Allocations)
 
 `wire.FrameLimits`, `wire.TlsPolicy` (borrows `trust_store_id`),
-`http.HttpLimits`, `coap.ObserveState`, `ble.Uuid`, `ble.Peripheral`,
+`http.HttpLimits`, `mqtt.MqttLimits`, `mqtt.PublishSize`, `mqtt.PublishReceipt`,
+`mqtt.InboundPacketHeader`, `coap.ObserveState`, `ble.Uuid`, `ble.Peripheral`,
 `threadmesh.NodeInfo`, `lorawan.DeviceRef`, `can.BusStatus`, `can.NodeRef`,
 `dds.Qos`, `timesync.ClockOffset`, `timesync.SyncStatus`, and all enum
 discriminants allocate 0 bytes.

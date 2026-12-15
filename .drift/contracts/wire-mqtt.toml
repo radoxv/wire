@@ -1,6 +1,6 @@
 drift = "0.3"
 id = "wire-mqtt"
-intent = "Verify wire.mqtt: OASIS MQTT 5.0 canonical VBI codec, §4.7 topic validation and wildcard matching with $-prefix isolation, TLS and identity enforcement, bounded subscriptions, and honest QoS 2 disclosure."
+intent = "Verify wire.mqtt: OASIS MQTT 5.0 canonical VBI codec, exact PUBLISH wire size accounting and max_packet_size/max_inflight enforcement, inbound pre-allocation VBI/limit error preservation, §4.7 topic validation and §4.8.2 $share/ shared filters with $-prefix isolation, TLS and identity enforcement, bounded subscriptions, and honest QoS 2 disclosure."
 
 [use]
 profile = "wire-api@1"
@@ -94,6 +94,90 @@ then.ok = false
 then.error_code = "130411"
 then.category = "invalid_input"
 then.int_output = 0
+
+[cases.publish-checked-exact-fit-counts-full-wire-packet]
+at = ["unit"]
+writes = []
+when.operation = "mqtt_publish_checked_exact_fit"
+when.int_limit = 80
+then.ok = true
+then.error_code = ""
+then.int_output = 80
+then.int_secondary = 78
+then.bool_output = true
+
+[cases.publish-checked-rejects-oversized-header-plus-payload]
+at = ["unit"]
+writes = []
+when.operation = "mqtt_publish_checked_oversized_rejected"
+when.int_limit = 79
+then.ok = false
+then.error_code = "130406"
+then.category = "limit_exceeded"
+then.int_output = 0
+
+[cases.publish-wire-size-topic-alias-and-vbi-boundary]
+at = ["unit"]
+writes = []
+when.operation = "mqtt_publish_size_topic_alias_vbi"
+then.ok = true
+then.error_code = ""
+then.int_output = 131
+then.int_secondary = 128
+then.bool_output = true
+
+[cases.publish-checked-unsupported-provider-fails-closed]
+at = ["unit"]
+writes = []
+when.operation = "mqtt_publish_checked_unsupported"
+then.ok = false
+then.error_code = "130413"
+then.category = "unsupported"
+then.int_output = 0
+
+[cases.publish-checked-enforces-max-inflight-limit]
+at = ["unit"]
+writes = []
+when.operation = "mqtt_publish_checked_max_inflight"
+when.int_limit = 1
+then.ok = false
+then.error_code = "130406"
+then.category = "limit_exceeded"
+then.int_output = 1
+then.int_secondary = 0
+
+[cases.receive-preserves-provider-vbi-and-limit-errors]
+at = ["unit"]
+writes = []
+when.operation = "mqtt_receive_preserves_vbi_and_limit"
+then.ok = false
+then.error_code = "130404"
+then.category = "corrupt"
+then.int_output = 0
+then.int_secondary = 130406
+
+[cases.shared-filter-valid-matches-and-isolates-dollar-sys]
+at = ["unit"]
+writes = []
+when.operation = "mqtt_shared_filter_valid_match"
+when.text_arg = "$share/workers/sport/+"
+when.text_secondary = "sport/tennis"
+then.ok = true
+then.error_code = ""
+then.text_output = "workers|sport/+"
+then.bool_output = true
+then.bool_secondary = false
+
+[cases.shared-filter-rejects-empty-group-and-unsupported-provider]
+at = ["unit"]
+writes = []
+when.operation = "mqtt_shared_filter_invalid_and_unsupported"
+when.text_arg = "$share//sport"
+then.ok = false
+then.error_code = "130403"
+then.category = "invalid_input"
+then.int_output = 0
+then.int_secondary = 130413
 
 [approval]
 behavior_ref = "dr2b:08068be1cecf"

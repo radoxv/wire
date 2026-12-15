@@ -4,6 +4,66 @@ All notable changes to `radoxv/wire` are documented in this file.
 
 ## [Unreleased]
 
+## 0.2.0
+
+- **`wire.mqtt` (`mqtt/publish_size.v`, `mqtt/mqtt.v`):**
+  - Add exact OASIS MQTT 5.0 §3.3 `PUBLISH` wire-size accounting (`PublishSize`,
+    `PublishProperties`, `PayloadFormat`, `UserProperty`, `PublishReceipt`,
+    `vbi_encoded_len`, `compute_publish_size`, `publish_properties_wire_len`,
+    `publish_wire_size`, `check_publish_size`, `Message.wire_size`) covering the
+    1-byte fixed header, 1..4-byte Remaining Length VBI, `2 + T` Topic Name (or
+    `T = 0` with valid non-zero Topic Alias + 3-byte property), QoS 1/2 2-byte
+    Packet Identifier, Properties Length VBI, all 8 OASIS §3.3.2.3 PUBLISH
+    properties, and payload using overflow-checked `u64` arithmetic.
+  - Add optional `MqttLimits.max_packet_size` (`effective_max_packet_size()`)
+    and `max_mqtt_packet_bytes` (`268_435_460`), and enforce full `PUBLISH`
+    wire size (not payload alone) in `Message.validate`, `Client.publish`,
+    `Client.publish_checked`, and `Client.receive`.
+  - Add opt-in `CheckedPublishFn` (`MqttProviderRef.publish_checked_fn`),
+    `Client.publish_checked`, `Client.inflight_count`,
+    `Client.supports_checked_publish`, `Client.supports_shared_subscriptions`,
+    and `err_not_supported = 130413`, copying all new provider fields explicitly
+    in `new_client`.
+  - Enforce `MqttLimits.max_inflight` across QoS 1/2 `publish_checked` calls
+    until protocol completion (`PUBACK`/`PUBCOMP`) — and across legacy
+    `Client.publish` callback lifetimes — with session-generation isolation on
+    `disconnect()`/`connect()` (protecting inflight and subscription state)
+    without holding `Client.mtx` across provider callbacks.
+  - Add pre-allocation inbound fixed-header validation
+    (`InboundPacketHeader`, `validate_inbound_fixed_header`, zero-slice and
+    TSan-safe on shared buffers) and preserve provider
+    `err_invalid_vbi (130404)`, `err_limit_exceeded (130406)`,
+    `err_canceled (130409)`, `err_deadline_exceeded (130410)`,
+    `err_not_supported (130413)`, and `err_not_connected (130408)` across
+    `Client.publish_checked`, `Client.publish`, and `Client.receive` (where
+    `Client.receive` also runs a fail-closed lower-bound re-check on the
+    returned `Message`).
+- **Behaviour notes for `0.1.1` callers:**
+  - `Message.validate` now accounts for full `PUBLISH` wire length rather than
+    payload length alone.
+  - `Client.subscribe` and `Client.unsubscribe` now validate `$share/` syntax
+    per OASIS §4.8.2 and fail closed with `err_not_supported (130413)` unless
+    `MqttProviderRef.supports_shared_subs` is explicitly set to `true`.
+  - Legacy `Client.publish` now shares `MqttLimits.max_inflight` enforcement
+    for concurrent QoS 1/2 publications (`err_limit_exceeded = 130406`).
+- **`wire.mqtt` (`mqtt/shared_filter.v`):**
+  - Add OASIS MQTT 5.0 §4.8.2 shared subscription parsing, validation, and
+    `$`-prefix isolation (`SharedFilter`, `is_shared_filter`,
+    `validate_shared_filter`, `parse_shared_filter`, `SharedFilter.is_valid`,
+    `SharedFilter.matches_topic`, `SharedFilter.destroy`).
+  - Integrate `$share/{ShareName}/{filter}` rules into `validate_topic_filter`,
+    `topic_matches`, `Client.subscribe`, and `Client.unsubscribe`, validating
+    syntax and `MqttProviderRef.supports_shared_subs` fail-closed before
+    reserving `max_subscriptions` slots and preserving full filter identity on
+    deduplication, QoS update, and unsubscribe.
+- **CI, Release & Assurance:**
+  - Add full MQTT 5.0 `PUBLISH` wire-encoder differential oracle and §4.8.2
+    `$share/` law suite in `mqtt/mqtt_laws_test.v`, plus concurrent TSan tests
+    for `max_inflight` and `$share/` `pending_subs` rollback in `mqtt/mqtt_test.v`.
+  - Extend `.drift/contracts/wire-mqtt.toml` (+8 cases, 16 contracts / 152 cases
+    total), update CI `v_deps` pins, and enable `attach_drift_evidence: true` in
+    `.github/workflows/release.yml`.
+
 ## 0.1.1
 
 - **`wire.mqtt`:** synchronize `Client.is_connected()` and `Client.subscription_count()`

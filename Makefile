@@ -80,7 +80,7 @@ tsan: vmod-shim
 ext-probe: vmod-shim
 	@tmp='$(CURDIR)/.build/ext-probe.'$$$$; mkdir -p "$$tmp"; \
 	trap 'rm -rf "$$tmp"' EXIT; \
-	printf 'module main\nimport net\nimport net.http as vhttp\nimport wire\nimport wire.http\nimport wire.mqtt\nimport wire.modbus\nimport wire.timesync\nfn main() {\n\t_ = net.AddrFamily.ip\n\t_ = vhttp.Method.get\n\t_ = wire.version\n\t_ = http.Method.get\n\t_ = mqtt.Qos.at_least_once_1\n\t_ = modbus.FunctionCode.read_holding_registers\n\t_ = timesync.SyncProtocol.ntp_v4\n}\n' > "$$tmp/shadow_probe.v"; \
+	printf 'module main\nimport net\nimport net.http as vhttp\nimport wire\nimport wire.http\nimport wire.mqtt\nimport wire.modbus\nimport wire.timesync\nfn main() {\n\t_ = net.AddrFamily.ip\n\t_ = vhttp.Method.get\n\t_ = wire.version\n\t_ = http.Method.get\n\t_ = mqtt.Qos.at_least_once_1\n\t_ = mqtt.err_not_supported\n\t_ = mqtt.PublishProperties{}\n\t_ = mqtt.PublishSize{}\n\t_ = mqtt.CheckedPublishFn(unsafe { nil })\n\t_ = mqtt.is_shared_filter("")\n\t_ = modbus.FunctionCode.read_holding_registers\n\t_ = timesync.SyncProtocol.ntp_v4\n}\n' > "$$tmp/shadow_probe.v"; \
 	VMODULES='$(VMODULES_PATH)' '$(V)' -W -check "$$tmp/shadow_probe.v"; \
 	cp examples/basic/main.v "$$tmp/ext_probe.v"; \
 	VMODULES='$(VMODULES_PATH)' '$(V)' -W -o "$$tmp/ext_gc" "$$tmp/ext_probe.v"; \

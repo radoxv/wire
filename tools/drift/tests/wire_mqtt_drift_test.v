@@ -7,6 +7,7 @@ import drift_v
 import observe
 import security.identity
 import security.primitives
+import sync
 import time
 import wire
 import wire.messaging
@@ -15,7 +16,17 @@ import x.json2
 
 struct DriftMqttProvider {
 mut:
-	connect_calls int
+	mtx            &sync.Mutex = unsafe { nil }
+	connect_calls  int
+	sub_calls      int
+	checked_writes int
+	last_size      mqtt.PublishSize
+	body_allocs    int
+	receive_mode   int
+	hold_ack       bool
+	in_cb          bool
+	release_ack    bool
+	next_pid       u16 = 1
 }
 
 fn drift_mqtt_connect(self voidptr, mut ctx bctx.Context, cfg &mqtt.ClientConfig, id &identity.Identity) ! {
@@ -27,9 +38,10 @@ fn drift_mqtt_connect(self voidptr, mut ctx bctx.Context, cfg &mqtt.ClientConfig
 }
 
 fn drift_mqtt_subscribe(self voidptr, mut ctx bctx.Context, filter string, qos mqtt.Qos) !mqtt.Qos {
-	_ = self
 	_ = ctx
 	_ = filter
+	mut st := unsafe { &DriftMqttProvider(self) }
+	st.sub_calls++
 	return qos
 }
 
@@ -46,10 +58,70 @@ fn drift_mqtt_publish(self voidptr, mut ctx bctx.Context, msg &mqtt.Message) !u1
 	return 1
 }
 
-fn drift_mqtt_receive(self voidptr, mut ctx bctx.Context, limits mqtt.MqttLimits) !mqtt.Message {
-	_ = self
+fn drift_mqtt_publish_checked(self voidptr, mut ctx bctx.Context, msg &mqtt.Message, props &mqtt.PublishProperties, size mqtt.PublishSize) !u16 {
 	_ = ctx
-	_ = limits
+	_ = props
+	mut st := unsafe { &DriftMqttProvider(self) }
+	if st.mtx != unsafe { nil } {
+		st.mtx.lock()
+		st.checked_writes++
+		st.last_size = size
+		hold := st.hold_ack && msg.qos != .at_most_once_0
+		if hold {
+			st.in_cb = true
+		}
+		st.mtx.unlock()
+		if hold {
+			start := time.sys_mono_now()
+			for {
+				st.mtx.lock()
+				rel := st.release_ack
+				st.mtx.unlock()
+				if rel {
+					break
+				}
+				now := time.sys_mono_now()
+				if now >= start && (now - start) >= u64(5_000_000_000) {
+					return errors.new_literal(mqtt.err_deadline_exceeded, .timeout,
+						'drift barrier timeout')
+				}
+				time.sleep(100 * time.microsecond)
+			}
+		}
+		if msg.qos == .at_most_once_0 {
+			return u16(0)
+		}
+		st.mtx.lock()
+		pid := st.next_pid
+		st.next_pid++
+		st.mtx.unlock()
+		return pid
+	}
+	st.checked_writes++
+	st.last_size = size
+	return if msg.qos == .at_most_once_0 { u16(0) } else { u16(1) }
+}
+
+fn drift_mqtt_receive(self voidptr, mut ctx bctx.Context, limits mqtt.MqttLimits) !mqtt.Message {
+	_ = ctx
+	mut st := unsafe { &DriftMqttProvider(self) }
+	if st.receive_mode == 1 {
+		bad_vbi := [u8(0x30), 0x80, 0x00]
+		defer {
+			unsafe { (&array(&bad_vbi)).free() }
+		}
+		_ = mqtt.validate_inbound_fixed_header(bad_vbi, limits)!
+		st.body_allocs++
+	} else if st.receive_mode == 2 {
+		mut big_hdr := [u8(0x30), 0x00, 0x00, 0x00, 0x00]
+		defer {
+			unsafe { (&array(&big_hdr)).free() }
+		}
+		n := mqtt.encode_vbi_into(limits.max_remaining_bytes, mut big_hdr[1..])!
+		_ = mqtt.validate_inbound_fixed_header(big_hdr[..1 + n], limits)!
+		st.body_allocs++
+	}
+	st.body_allocs++
 	mut p := [u8(1)]
 	defer {
 		unsafe { p.free() }
@@ -59,6 +131,46 @@ fn drift_mqtt_receive(self voidptr, mut ctx bctx.Context, limits mqtt.MqttLimits
 
 fn drift_mqtt_disconnect(self voidptr) ! {
 	_ = self
+}
+
+struct DriftInflightWorkerArgs {
+mut:
+	client &mqtt.Client = unsafe { nil }
+	ok     bool
+}
+
+fn drift_inflight_worker(args &DriftInflightWorkerArgs) {
+	mut a := unsafe { args }
+	mut bg := &bctx.Context{}
+	unsafe {
+		*bg = bctx.background()
+	}
+	mut p := [u8(0x01)]
+	mut msg := &mqtt.Message{}
+	mv := mqtt.new_message('sensors/hold', p, .at_least_once_1, false, false, 0, '') or {
+		errors.destroy_error(err)
+		unsafe {
+			p.free()
+			free(msg)
+			free(bg)
+		}
+		return
+	}
+	unsafe {
+		p.free()
+		*msg = mv
+	}
+	empty_p := mqtt.PublishProperties{}
+	if _ := a.client.publish_checked(mut bg, msg, &empty_p) {
+		a.ok = true
+	} else {
+		errors.destroy_error(err)
+	}
+	msg.destroy()
+	unsafe {
+		free(msg)
+		free(bg)
+	}
 }
 
 fn drift_mqtt_identity(clk observe.ClockRef) !identity.Identity {
@@ -131,6 +243,8 @@ fn run_mqtt_case(mut ctx drift_v.DriftContext, case_id string) ! {
 	mut err_code := ''
 	mut category := ''
 	mut status := ''
+	mut text_out := ''
+	mut text_out_owned := false
 	mut int_out := i64(0)
 	mut int_sec := i64(0)
 	mut bool_out := false
@@ -380,6 +494,507 @@ fn run_mqtt_case(mut ctx drift_v.DriftContext, case_id string) ! {
 			}
 			int_out = i64(prov_st.connect_calls)
 		}
+		'mqtt_publish_checked_exact_fit', 'mqtt_publish_checked_oversized_rejected' {
+			max_pkt := u32(ctx.when_int(case_id, 'int_limit')!)
+			mut ep := wire.parse_endpoint('mqtts://broker.acme.test:8883/v1', schemes,
+				256)!
+			defer {
+				ep.destroy()
+			}
+			mut prov_st := DriftMqttProvider{}
+			prov := mqtt.MqttProviderRef{
+				self:               &prov_st
+				connect_fn:         drift_mqtt_connect
+				subscribe_fn:       drift_mqtt_subscribe
+				unsubscribe_fn:     drift_mqtt_unsubscribe
+				publish_fn:         drift_mqtt_publish
+				receive_fn:         drift_mqtt_receive
+				disconnect_fn:      drift_mqtt_disconnect
+				supports_tls:       true
+				name:               'drift-mqtt'
+				publish_checked_fn: drift_mqtt_publish_checked
+			}
+			mut client := mqtt.new_client(mqtt.ClientConfig{
+				client_id:       'c1'
+				endpoint:        ep
+				tls:             wire.TlsPolicy{
+					mode:            .verify_strict
+					min_version:     .tls_1_3
+					verify_hostname: true
+					trust_store_id:  'roots'
+				}
+				reconnect:       wire.ReconnectPolicy{
+					mode: .never
+				}
+				keep_alive_mode: .seconds
+				keep_alive_sec:  30
+				clean_start:     true
+				limits:          mqtt.MqttLimits{
+					max_remaining_bytes: 256
+					max_topic_bytes:     128
+					max_inflight:        4
+					max_subscriptions:   4
+					max_packet_size:     max_pkt
+				}
+				plaintext:       .forbid_plaintext
+				clock:           clk
+			}, prov)!
+			defer {
+				client.destroy()
+			}
+			mut id := drift_mqtt_identity(clk)!
+			defer {
+				id.destroy()
+			}
+			mut bg := bctx.background()
+			client.connect(mut bg, &id)!
+			p := [u8(1), 2, 3, 4, 5]
+			corr := [u8(0xde), 0xad]
+			ups := [mqtt.UserProperty{
+				key:   'k'
+				value: 'v'
+			}]
+			defer {
+				unsafe {
+					(&array(&p)).free()
+					(&array(&corr)).free()
+					(&array(&ups)).free()
+				}
+			}
+			mut msg := mqtt.new_message('sensors/bay1/temp', p, .at_least_once_1, false,
+				false, 0, 'reply/bay1')!
+			defer {
+				msg.destroy()
+			}
+			props := mqtt.PublishProperties{
+				payload_format:     .utf8_text
+				has_message_expiry: true
+				message_expiry_sec: 60
+				correlation_data:   corr
+				content_type:       'application/json'
+				user_properties:    ups
+			}
+			if rcpt := client.publish_checked(mut bg, &msg, &props) {
+				ok = true
+				int_out = i64(rcpt.size.total_bytes)
+				int_sec = i64(rcpt.size.remaining_bytes)
+				bool_out = prov_st.checked_writes == 1
+					&& prov_st.last_size.total_bytes == rcpt.size.total_bytes
+					&& prov_st.last_size.remaining_bytes == rcpt.size.remaining_bytes
+			} else {
+				ok = false
+				err_code = '${errors.code_of(err)}'
+				category = errors.code_name(errors.category_of(err))
+				errors.destroy_error(err)
+				int_out = i64(prov_st.checked_writes)
+			}
+		}
+		'mqtt_publish_size_topic_alias_vbi' {
+			mut p120 := []u8{len: 120, init: u8(0x33)}
+			defer {
+				unsafe { p120.free() }
+			}
+			mut msg := mqtt.new_message('factory/line1/sensor/temp', p120, .at_least_once_1,
+				false, false, 0, '')!
+			defer {
+				msg.destroy()
+			}
+			props := mqtt.PublishProperties{
+				topic_alias:     7
+				omit_topic_name: true
+			}
+			sz := mqtt.publish_wire_size(&msg, &props)!
+			int_out = i64(sz.total_bytes)
+			int_sec = i64(sz.remaining_bytes)
+			bool_out = sz.fixed_header_bytes == 3 && sz.topic_field_bytes == 2
+				&& sz.properties_bytes == 3
+		}
+		'mqtt_publish_checked_unsupported' {
+			mut ep := wire.parse_endpoint('mqtts://broker.acme.test:8883/v1', schemes,
+				256)!
+			defer {
+				ep.destroy()
+			}
+			mut prov_st := DriftMqttProvider{}
+			prov := mqtt.MqttProviderRef{
+				self:           &prov_st
+				connect_fn:     drift_mqtt_connect
+				subscribe_fn:   drift_mqtt_subscribe
+				unsubscribe_fn: drift_mqtt_unsubscribe
+				publish_fn:     drift_mqtt_publish
+				receive_fn:     drift_mqtt_receive
+				disconnect_fn:  drift_mqtt_disconnect
+				supports_tls:   true
+				name:           'drift-mqtt-legacy'
+			}
+			mut client := mqtt.new_client(mqtt.ClientConfig{
+				client_id:       'c1'
+				endpoint:        ep
+				tls:             wire.TlsPolicy{
+					mode:            .verify_strict
+					min_version:     .tls_1_3
+					verify_hostname: true
+					trust_store_id:  'roots'
+				}
+				reconnect:       wire.ReconnectPolicy{
+					mode: .never
+				}
+				keep_alive_mode: .seconds
+				keep_alive_sec:  30
+				clean_start:     true
+				limits:          mqtt.MqttLimits{
+					max_remaining_bytes: 256
+					max_topic_bytes:     128
+					max_inflight:        4
+					max_subscriptions:   4
+				}
+				plaintext:       .forbid_plaintext
+				clock:           clk
+			}, prov)!
+			defer {
+				client.destroy()
+			}
+			mut id := drift_mqtt_identity(clk)!
+			defer {
+				id.destroy()
+			}
+			mut bg := bctx.background()
+			client.connect(mut bg, &id)!
+			p := [u8(1)]
+			defer {
+				unsafe { (&array(&p)).free() }
+			}
+			mut msg := mqtt.new_message('sensors/t', p, .at_most_once_0, false, false,
+				0, '')!
+			defer {
+				msg.destroy()
+			}
+			empty_p := mqtt.PublishProperties{}
+			if _ := client.publish_checked(mut bg, &msg, &empty_p) {
+				ok = true
+			} else {
+				ok = false
+				err_code = '${errors.code_of(err)}'
+				category = errors.code_name(errors.category_of(err))
+				errors.destroy_error(err)
+			}
+			int_out = i64(prov_st.checked_writes)
+		}
+		'mqtt_publish_checked_max_inflight' {
+			lim := u16(ctx.when_int(case_id, 'int_limit')!)
+			mut ep := wire.parse_endpoint('mqtts://broker.acme.test:8883/v1', schemes,
+				256)!
+			defer {
+				ep.destroy()
+			}
+			mut pmtx := &sync.Mutex{}
+			pmtx.init()
+			mut prov_st := &DriftMqttProvider{
+				mtx:      pmtx
+				hold_ack: true
+			}
+			defer {
+				pmtx.destroy()
+				unsafe {
+					free(pmtx)
+					free(prov_st)
+				}
+			}
+			prov := mqtt.MqttProviderRef{
+				self:               voidptr(prov_st)
+				connect_fn:         drift_mqtt_connect
+				subscribe_fn:       drift_mqtt_subscribe
+				unsubscribe_fn:     drift_mqtt_unsubscribe
+				publish_fn:         drift_mqtt_publish
+				receive_fn:         drift_mqtt_receive
+				disconnect_fn:      drift_mqtt_disconnect
+				supports_tls:       true
+				name:               'drift-mqtt-inflight'
+				publish_checked_fn: drift_mqtt_publish_checked
+			}
+			mut client := &mqtt.Client{}
+			cv := mqtt.new_client(mqtt.ClientConfig{
+				client_id:       'c-inf'
+				endpoint:        ep
+				tls:             wire.TlsPolicy{
+					mode:            .verify_strict
+					min_version:     .tls_1_3
+					verify_hostname: true
+					trust_store_id:  'roots'
+				}
+				reconnect:       wire.ReconnectPolicy{
+					mode: .never
+				}
+				keep_alive_mode: .seconds
+				keep_alive_sec:  30
+				clean_start:     true
+				limits:          mqtt.MqttLimits{
+					max_remaining_bytes: 256
+					max_topic_bytes:     128
+					max_inflight:        lim
+					max_subscriptions:   4
+				}
+				plaintext:       .forbid_plaintext
+				clock:           clk
+			}, prov) or {
+				unsafe { free(client) }
+				return err
+			}
+			unsafe {
+				*client = cv
+			}
+			defer {
+				client.destroy()
+				unsafe { free(client) }
+			}
+			mut id := drift_mqtt_identity(clk)!
+			defer {
+				id.destroy()
+			}
+			mut bg := bctx.background()
+			client.connect(mut bg, &id)!
+			mut w := &DriftInflightWorkerArgs{
+				client: client
+			}
+			defer {
+				unsafe { free(w) }
+			}
+			th := spawn drift_inflight_worker(w)
+			start := time.sys_mono_now()
+			for {
+				pmtx.lock()
+				in_cb := prov_st.in_cb
+				pmtx.unlock()
+				if in_cb {
+					break
+				}
+				now := time.sys_mono_now()
+				if now >= start && (now - start) >= u64(5_000_000_000) {
+					break
+				}
+				time.sleep(100 * time.microsecond)
+			}
+			int_out = i64(client.inflight_count())
+			p2 := [u8(0x02)]
+			defer {
+				unsafe { (&array(&p2)).free() }
+			}
+			mut m2 := mqtt.new_message('sensors/c2', p2, .at_least_once_1, false, false,
+				0, '')!
+			defer {
+				m2.destroy()
+			}
+			empty_p := mqtt.PublishProperties{}
+			if _ := client.publish_checked(mut bg, &m2, &empty_p) {
+				ok = true
+			} else {
+				ok = false
+				err_code = '${errors.code_of(err)}'
+				category = errors.code_name(errors.category_of(err))
+				errors.destroy_error(err)
+			}
+			pmtx.lock()
+			prov_st.release_ack = true
+			pmtx.unlock()
+			th.wait()
+			assert w.ok
+			int_sec = i64(client.inflight_count())
+		}
+		'mqtt_receive_preserves_vbi_and_limit' {
+			mut ep := wire.parse_endpoint('mqtts://broker.acme.test:8883/v1', schemes,
+				256)!
+			defer {
+				ep.destroy()
+			}
+			mut prov_st := DriftMqttProvider{
+				receive_mode: 1
+			}
+			prov := mqtt.MqttProviderRef{
+				self:           &prov_st
+				connect_fn:     drift_mqtt_connect
+				subscribe_fn:   drift_mqtt_subscribe
+				unsubscribe_fn: drift_mqtt_unsubscribe
+				publish_fn:     drift_mqtt_publish
+				receive_fn:     drift_mqtt_receive
+				disconnect_fn:  drift_mqtt_disconnect
+				supports_tls:   true
+				name:           'drift-mqtt-rcv'
+			}
+			mut client := mqtt.new_client(mqtt.ClientConfig{
+				client_id:       'c-rcv'
+				endpoint:        ep
+				tls:             wire.TlsPolicy{
+					mode:            .verify_strict
+					min_version:     .tls_1_3
+					verify_hostname: true
+					trust_store_id:  'roots'
+				}
+				reconnect:       wire.ReconnectPolicy{
+					mode: .never
+				}
+				keep_alive_mode: .seconds
+				keep_alive_sec:  30
+				clean_start:     true
+				limits:          mqtt.MqttLimits{
+					max_remaining_bytes: 64
+					max_topic_bytes:     64
+					max_inflight:        4
+					max_subscriptions:   4
+					max_packet_size:     65
+				}
+				plaintext:       .forbid_plaintext
+				clock:           clk
+			}, prov)!
+			defer {
+				client.destroy()
+			}
+			mut id := drift_mqtt_identity(clk)!
+			defer {
+				id.destroy()
+			}
+			mut bg := bctx.background()
+			client.connect(mut bg, &id)!
+			if mut r1 := client.receive(mut bg) {
+				r1.destroy()
+				ok = true
+			} else {
+				ok = false
+				err_code = '${errors.code_of(err)}'
+				category = errors.code_name(errors.category_of(err))
+				errors.destroy_error(err)
+			}
+			prov_st.receive_mode = 2
+			if mut r2 := client.receive(mut bg) {
+				r2.destroy()
+			} else {
+				int_sec = i64(errors.code_of(err))
+				errors.destroy_error(err)
+			}
+			int_out = i64(prov_st.body_allocs)
+		}
+		'mqtt_shared_filter_valid_match' {
+			f := ctx.when_str(case_id, 'text_arg')!
+			t := ctx.when_str(case_id, 'text_secondary')!
+			mut sf := mqtt.parse_shared_filter(f, 128)!
+			defer {
+				sf.destroy()
+			}
+			text_out = '${sf.share_name}|${sf.topic_filter}'
+			text_out_owned = true
+			bool_out = sf.matches_topic(t)
+			bool_sec = mqtt.topic_matches(r'$share/workers/#', r'$SYS/broker/load')!
+		}
+		'mqtt_shared_filter_invalid_and_unsupported' {
+			bad_f := ctx.when_str(case_id, 'text_arg')!
+			mut ep := wire.parse_endpoint('mqtts://broker.acme.test:8883/v1', schemes,
+				256)!
+			defer {
+				ep.destroy()
+			}
+			mut prov_st := DriftMqttProvider{}
+			prov_sup := mqtt.MqttProviderRef{
+				self:                 &prov_st
+				connect_fn:           drift_mqtt_connect
+				subscribe_fn:         drift_mqtt_subscribe
+				unsubscribe_fn:       drift_mqtt_unsubscribe
+				publish_fn:           drift_mqtt_publish
+				receive_fn:           drift_mqtt_receive
+				disconnect_fn:        drift_mqtt_disconnect
+				supports_tls:         true
+				name:                 'drift-mqtt-sh'
+				supports_shared_subs: true
+			}
+			mut c_sup := mqtt.new_client(mqtt.ClientConfig{
+				client_id:       'c-sh1'
+				endpoint:        ep
+				tls:             wire.TlsPolicy{
+					mode:            .verify_strict
+					min_version:     .tls_1_3
+					verify_hostname: true
+					trust_store_id:  'roots'
+				}
+				reconnect:       wire.ReconnectPolicy{
+					mode: .never
+				}
+				keep_alive_mode: .seconds
+				keep_alive_sec:  30
+				clean_start:     true
+				limits:          mqtt.MqttLimits{
+					max_remaining_bytes: 256
+					max_topic_bytes:     128
+					max_inflight:        4
+					max_subscriptions:   2
+				}
+				plaintext:       .forbid_plaintext
+				clock:           clk
+			}, prov_sup)!
+			defer {
+				c_sup.destroy()
+			}
+			mut id := drift_mqtt_identity(clk)!
+			defer {
+				id.destroy()
+			}
+			mut bg := bctx.background()
+			c_sup.connect(mut bg, &id)!
+			if mut sub_b := c_sup.subscribe(mut bg, bad_f, .at_least_once_1) {
+				sub_b.destroy()
+				ok = true
+			} else {
+				ok = false
+				err_code = '${errors.code_of(err)}'
+				category = errors.code_name(errors.category_of(err))
+				errors.destroy_error(err)
+			}
+			int_out = i64(c_sup.subscription_count())
+
+			prov_unsup := mqtt.MqttProviderRef{
+				self:           &prov_st
+				connect_fn:     drift_mqtt_connect
+				subscribe_fn:   drift_mqtt_subscribe
+				unsubscribe_fn: drift_mqtt_unsubscribe
+				publish_fn:     drift_mqtt_publish
+				receive_fn:     drift_mqtt_receive
+				disconnect_fn:  drift_mqtt_disconnect
+				supports_tls:   true
+				name:           'drift-mqtt-nosh'
+			}
+			mut c_unsup := mqtt.new_client(mqtt.ClientConfig{
+				client_id:       'c-sh2'
+				endpoint:        ep
+				tls:             wire.TlsPolicy{
+					mode:            .verify_strict
+					min_version:     .tls_1_3
+					verify_hostname: true
+					trust_store_id:  'roots'
+				}
+				reconnect:       wire.ReconnectPolicy{
+					mode: .never
+				}
+				keep_alive_mode: .seconds
+				keep_alive_sec:  30
+				clean_start:     true
+				limits:          mqtt.MqttLimits{
+					max_remaining_bytes: 256
+					max_topic_bytes:     128
+					max_inflight:        4
+					max_subscriptions:   2
+				}
+				plaintext:       .forbid_plaintext
+				clock:           clk
+			}, prov_unsup)!
+			defer {
+				c_unsup.destroy()
+			}
+			c_unsup.connect(mut bg, &id)!
+			if mut sub_u := c_unsup.subscribe(mut bg, r'$share/g/sport/+', .at_least_once_1) {
+				sub_u.destroy()
+			} else {
+				int_sec = i64(errors.code_of(err))
+				errors.destroy_error(err)
+			}
+			assert prov_st.sub_calls == 0
+		}
 		else {
 			return error('unsupported mqtt drift operation: ${op}')
 		}
@@ -390,6 +1005,7 @@ fn run_mqtt_case(mut ctx drift_v.DriftContext, case_id string) ! {
 	obs_map['error_code'] = json2.Any(err_code)
 	obs_map['category'] = json2.Any(category)
 	obs_map['status'] = json2.Any(status)
+	obs_map['text_output'] = json2.Any(text_out)
 	obs_map['int_output'] = json2.Any(int_out)
 	obs_map['int_secondary'] = json2.Any(int_sec)
 	obs_map['bool_output'] = json2.Any(bool_out)
@@ -400,6 +1016,9 @@ fn run_mqtt_case(mut ctx drift_v.DriftContext, case_id string) ! {
 			obs.free()
 			if err_code != '' {
 				err_code.free()
+			}
+			if text_out_owned && text_out != '' {
+				text_out.free()
 			}
 		}
 	}
@@ -421,6 +1040,14 @@ fn test_wire_mqtt_contract() ! {
 		'client-requires-valid-identity-and-bounds-subs',
 		'qos2-honest-exactly-once-predicate',
 		'client-rejects-uninitialized-identity-zero-connects',
+		'publish-checked-exact-fit-counts-full-wire-packet',
+		'publish-checked-rejects-oversized-header-plus-payload',
+		'publish-wire-size-topic-alias-and-vbi-boundary',
+		'publish-checked-unsupported-provider-fails-closed',
+		'publish-checked-enforces-max-inflight-limit',
+		'receive-preserves-provider-vbi-and-limit-errors',
+		'shared-filter-valid-matches-and-isolates-dollar-sys',
+		'shared-filter-rejects-empty-group-and-unsupported-provider',
 	]
 	outcome := drift_v.run_drift_case(drift_v.RunOptions{
 		contract: 'wire-mqtt'
