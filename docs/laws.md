@@ -37,6 +37,20 @@ that never duplicate internal production predicates.
   `acked + inflight + queued + dead_letter == unique_accepted_publishes`.
 - **Idempotency Deduplication Invariant:** republishing an identical
   `idempotency_key` within the dedup window never duplicates queue depth.
+- **Weighted Rendezvous Hashing (HRW) Exact & Statistical Laws:** pure-integer
+  Q6.56 `-ln(U)` scores match an independent `math.log` oracle within `< 1 ULP`
+  (`< 1e-12` relative error) with pinned cross-platform KAT vectors, fast
+  lower-bound selection matches brute-force full scan bit-for-bit across equal,
+  moderate, and extreme weight ratios, permutation order does not alter winners,
+  removing a node moves zero keys belonging to surviving nodes, adding a node
+  remaps keys exclusively onto the new node (`moved_fraction ≈ w_changed / sum(w)`
+  vs modulo-hash `~(N-1)/N`), and unequal weights (`1:2:4:8`) satisfy
+  chi-squared and exact binomial z-score proportionality bounds.
+- **Epoch/Drain `.per_key_fifo` Transition Law:** over randomized concurrent
+  publish/receive/ack/nack/rebalance traces against an independent model
+  oracle, no two consumers ever hold an in-flight delivery for the same
+  `(topic, partition_key)` and completed/redelivered sequences per key remain
+  strictly monotonic across topology transitions.
 
 ## 5. `wire.mqtt`
 

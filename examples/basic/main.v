@@ -6,6 +6,7 @@ import wire.can
 import wire.coap
 import wire.dds
 import wire.discovery
+import wire.messaging
 import wire.modbus
 import wire.mqtt
 import wire.timesync
@@ -45,6 +46,50 @@ fn demo_core_framing() ! {
 	}
 	assert decoded.sequence == 42
 	_ = codec.ChecksumPolicy.crc32c
+}
+
+fn demo_messaging_hrw() ! {
+	cfg := messaging.RouterConfig{
+		hash_version:      .siphash_2_4_v1
+		max_nodes:         8
+		max_node_id_bytes: 32
+		max_key_bytes:     64
+		max_inflight_keys: 16
+	}
+	nodes := [
+		messaging.RouterNode{
+			id:     'worker-a'
+			weight: 1
+		},
+		messaging.RouterNode{
+			id:     'worker-b'
+			weight: 2
+		},
+		messaging.RouterNode{
+			id:     'worker-c'
+			weight: 4
+		},
+	]
+	defer {
+		unsafe { (&array(&nodes)).free() }
+	}
+	mut router := messaging.new_rendezvous_router(cfg, nodes)!
+	defer {
+		router.destroy()
+	}
+	tgt := router.route('order-42')!
+	assert tgt.is_valid() && tgt.epoch == 1
+	mut owner_buf := []u8{len: 32}
+	defer {
+		unsafe { owner_buf.free() }
+	}
+	n := router.route_into('order-42', mut owner_buf)!
+	assert n > 0
+	st := router.add_node(messaging.RouterNode{
+		id:     'worker-d'
+		weight: 8
+	})!
+	assert st.epoch == 2 && st.total_weight == 15 && st.phase == .stable
 }
 
 fn demo_mqtt() ! {
@@ -184,6 +229,7 @@ fn demo_timesync() ! {
 
 fn run() ! {
 	demo_core_framing()!
+	demo_messaging_hrw()!
 	demo_mqtt()!
 	demo_mqtt_publish_and_shared()!
 	demo_coap()!

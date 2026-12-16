@@ -1,6 +1,6 @@
 drift = "0.3"
 id = "wire-messaging"
-intent = "Verify wire.messaging: scoped Publisher, idempotency-key deduplication, bounded prefetch/inflight, explicit ack/nack/expiry redelivery, dead-letter routing, conservation counters, and honest non-exactly-once effects predicate."
+intent = "Verify wire.messaging: scoped Publisher, idempotency-key deduplication, bounded prefetch/inflight, explicit ack/nack/expiry redelivery, dead-letter routing, conservation counters, honest non-exactly-once effects predicate, versioned Weighted Rendezvous Hashing (HRW), and epoch/drain per-key FIFO rebalance fencing."
 
 [use]
 profile = "wire-api@1"
@@ -96,6 +96,84 @@ then.ok = false
 then.error_code = "130306"
 then.category = "conflict"
 then.int_output = 1
+
+[cases.hrw-weighted-balance-and-order-invariance]
+at = ["unit"]
+writes = []
+when.operation = "hrw_weighted_balance"
+when.int_limit = 4
+then.ok = true
+then.error_code = ""
+then.int_output = 15
+then.int_secondary = 0
+then.bool_output = true
+
+[cases.hrw-remove-node-minimal-disruption]
+at = ["unit"]
+writes = []
+when.operation = "hrw_remove_minimal"
+then.ok = true
+then.error_code = ""
+then.int_output = 0
+then.int_secondary = 2
+then.bool_output = true
+
+[cases.hrw-add-node-minimal-disruption]
+at = ["unit"]
+writes = []
+when.operation = "hrw_add_minimal"
+then.ok = true
+then.error_code = ""
+then.int_output = 0
+then.int_secondary = 2
+then.bool_output = true
+
+[cases.hrw-zero-weight-rejected-fail-closed]
+at = ["unit"]
+writes = []
+when.operation = "hrw_zero_weight_rejected"
+then.ok = false
+then.error_code = "130301"
+then.category = "invalid_input"
+
+[cases.hrw-route-into-small-buffer-atomic]
+at = ["unit"]
+writes = []
+when.operation = "hrw_route_into_small_buf"
+then.ok = false
+then.error_code = "130313"
+then.category = "invalid_input"
+then.bool_output = true
+
+[cases.hrw-draining-fence-blocks-new-owner]
+at = ["unit"]
+writes = []
+when.operation = "hrw_draining_blocks_new_owner"
+then.ok = false
+then.error_code = "130318"
+then.category = "conflict"
+then.status = "draining"
+then.int_output = 1
+
+[cases.hrw-rebalance-overlap-rejected-while-draining]
+at = ["unit"]
+writes = []
+when.operation = "hrw_rebalance_overlap_rejected"
+then.ok = false
+then.error_code = "130317"
+then.category = "conflict"
+then.int_output = 2
+
+[cases.broker-routed-rebalance-preserves-per-key-fifo]
+at = ["unit"]
+writes = []
+when.operation = "broker_routed_fifo_rebalance"
+then.ok = true
+then.error_code = ""
+then.status = "stable"
+then.int_output = 1
+then.int_secondary = 2
+then.bool_output = true
 
 [approval]
 behavior_ref = "dr2b:3f3179e029ce"

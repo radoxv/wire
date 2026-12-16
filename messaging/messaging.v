@@ -210,10 +210,48 @@ fn free_stored_envelope(mut e StoredEnvelope) {
 	free_str_only(e.idempotency_key)
 	free_str_only(e.topic)
 	free_str_only(e.partition_key)
+	free_str_only(e.owner_consumer_id)
 	if e.payload.cap > 0 {
 		unsafe { e.payload.free() }
 	}
 	e = StoredEnvelope{}
+}
+
+fn clear_envelope_owner(mut e StoredEnvelope) {
+	free_str_only(e.owner_consumer_id)
+	e.owner_consumer_id = ''
+	e.delivery_epoch = 0
+}
+
+fn effective_routing_key(e &StoredEnvelope) string {
+	return if e.partition_key != '' { e.partition_key } else { e.id }
+}
+
+fn count_broker_draining_inflight(state &BrokerState, nodes []WeightedNode) int {
+	if !state.routed || nodes.len == 0 {
+		return 0
+	}
+	mut draining := 0
+	for i := 0; i < state.entries.len; i++ {
+		if state.entries[i].state == 1 {
+			key := effective_routing_key(&state.entries[i])
+			target_idx := hrw_select_node(nodes, state.router_cfg.hash_version, key)
+			if nodes[target_idx].id != state.entries[i].owner_consumer_id {
+				draining++
+			}
+		}
+	}
+	return draining
+}
+
+fn maybe_complete_broker_rebalance(mut state BrokerState) {
+	if !state.routed || state.router_phase != .draining {
+		return
+	}
+	if count_broker_draining_inflight(state, state.router_nodes) == 0 {
+		state.router_prev_epoch = 0
+		state.router_phase = .stable
+	}
 }
 
 fn clone_entry_message(e &StoredEnvelope) Message {
@@ -271,6 +309,8 @@ mut:
 	delivered_mono_ns    u64
 	sequence             u64
 	state                u8
+	owner_consumer_id    string
+	delivery_epoch       u64
 }
 
 struct DedupRecord {
@@ -280,17 +320,24 @@ struct DedupRecord {
 
 struct BrokerState {
 mut:
-	cfg              BrokerConfig
-	entries          []StoredEnvelope
-	dedup            []DedupRecord
-	next_seq         u64
-	unique_published u64
-	deduplicated     u64
-	acked_count      u64
-	dead_letter_cnt  u64
-	active_children  int
-	closed           bool
-	mtx              &sync.Mutex = unsafe { nil }
+	cfg                 BrokerConfig
+	entries             []StoredEnvelope
+	dedup               []DedupRecord
+	next_seq            u64
+	unique_published    u64
+	deduplicated        u64
+	acked_count         u64
+	dead_letter_cnt     u64
+	active_children     int
+	closed              bool
+	routed              bool
+	router_cfg          RouterConfig
+	router_epoch        u64
+	router_prev_epoch   u64
+	router_phase        RebalancePhase
+	router_nodes        []WeightedNode
+	router_total_weight u64
+	mtx                 &sync.Mutex = unsafe { nil }
 }
 
 // Broker is a bounded, mutex-synchronized in-memory competing-consumer pub/sub queue.
@@ -444,6 +491,164 @@ pub fn (mut b Broker) stats() BrokerStats {
 	}
 }
 
+// enable_rendezvous_routing activates deterministic Weighted Rendezvous Hashing (HRW)
+// with epoch/drain per-key FIFO transition fencing on b starting at epoch 1.
+// Fails closed if b is closed, already routed, has pre-existing in-flight deliveries,
+// if cfg.max_key_bytes < b.limits.max_id_bytes, or if cfg.max_node_id_bytes > b.limits.max_id_bytes.
+pub fn (mut b Broker) enable_rendezvous_routing(cfg RouterConfig, initial_nodes []RouterNode) !RebalanceStatus {
+	if !b.initialized || b.state == unsafe { nil } || b.state.mtx == unsafe { nil } {
+		return errors.new_literal(err_uninitialized, .invalid_input, 'uninitialized broker')
+	}
+	cfg.validate()!
+	if cfg.max_key_bytes < b.state.cfg.limits.max_id_bytes
+		|| cfg.max_node_id_bytes > b.state.cfg.limits.max_id_bytes {
+		return errors.new_literal(err_invalid_config, .invalid_input, 'router key/node id bounds incompatible with broker max_id_bytes')
+	}
+	mut built, total_w := validate_and_build_weighted_nodes(cfg, initial_nodes)!
+	b.state.mtx.lock()
+	defer {
+		b.state.mtx.unlock()
+	}
+	if b.state.closed {
+		free_weighted_nodes(mut built)
+		return errors.new_literal(err_closed, .closed, 'broker is closed')
+	}
+	if b.state.routed {
+		free_weighted_nodes(mut built)
+		return errors.new_literal(err_rebalance_in_progress, .conflict, 'broker rendezvous routing already enabled')
+	}
+	for i := 0; i < b.state.entries.len; i++ {
+		if b.state.entries[i].state == 1 {
+			free_weighted_nodes(mut built)
+			return errors.new_literal(err_rebalance_in_progress, .conflict, 'cannot enable routing while unrouted deliveries are in flight')
+		}
+	}
+	b.state.routed = true
+	b.state.router_cfg = cfg
+	b.state.router_epoch = 1
+	b.state.router_prev_epoch = 0
+	b.state.router_phase = .stable
+	b.state.router_nodes = built
+	b.state.router_total_weight = total_w
+	return RebalanceStatus{
+		enabled:           true
+		epoch:             1
+		prev_epoch:        0
+		phase:             .stable
+		node_count:        b.state.router_nodes.len
+		total_weight:      total_w
+		draining_inflight: 0
+	}
+}
+
+// rebalance_routing atomically transitions b's weighted HRW topology to next_nodes at epoch + 1.
+// Enters RebalancePhase.draining when any in-flight message's current owner differs from its new
+// HRW target, fencing both old and new owners per key until all migrating deliveries settle.
+pub fn (mut b Broker) rebalance_routing(next_nodes []RouterNode) !RebalanceStatus {
+	if !b.initialized || b.state == unsafe { nil } || b.state.mtx == unsafe { nil } {
+		return errors.new_literal(err_uninitialized, .invalid_input, 'uninitialized broker')
+	}
+	b.state.mtx.lock()
+	if b.state.closed {
+		b.state.mtx.unlock()
+		return errors.new_literal(err_closed, .closed, 'broker is closed')
+	}
+	if !b.state.routed {
+		b.state.mtx.unlock()
+		return errors.new_literal(err_invalid_config, .invalid_input, 'broker rendezvous routing not enabled')
+	}
+	cfg := b.state.router_cfg
+	b.state.mtx.unlock()
+
+	mut built, total_w := validate_and_build_weighted_nodes(cfg, next_nodes)!
+	b.state.mtx.lock()
+	defer {
+		b.state.mtx.unlock()
+	}
+	if b.state.closed {
+		free_weighted_nodes(mut built)
+		return errors.new_literal(err_closed, .closed, 'broker is closed')
+	}
+	if b.state.router_phase == .draining {
+		free_weighted_nodes(mut built)
+		return errors.new_literal(err_rebalance_in_progress, .conflict, 'broker rebalance already draining prior epoch')
+	}
+	if b.state.router_epoch == hrw_max_u64 {
+		free_weighted_nodes(mut built)
+		return errors.new_literal(err_limit_exceeded, .limit_exceeded, 'broker router epoch overflow')
+	}
+	draining := count_broker_draining_inflight(b.state, built)
+	old_epoch := b.state.router_epoch
+	b.state.router_epoch++
+	b.state.router_total_weight = total_w
+	free_weighted_nodes(mut b.state.router_nodes)
+	b.state.router_nodes = built
+	if draining > 0 {
+		b.state.router_prev_epoch = old_epoch
+		b.state.router_phase = .draining
+	} else {
+		b.state.router_prev_epoch = 0
+		b.state.router_phase = .stable
+	}
+	return RebalanceStatus{
+		enabled:           true
+		epoch:             b.state.router_epoch
+		prev_epoch:        b.state.router_prev_epoch
+		phase:             b.state.router_phase
+		node_count:        b.state.router_nodes.len
+		total_weight:      total_w
+		draining_inflight: draining
+	}
+}
+
+// routing_status returns a lock-consistent snapshot of b's HRW routing epoch and drain fence.
+pub fn (mut b Broker) routing_status() RebalanceStatus {
+	if !b.initialized || b.state == unsafe { nil } || b.state.mtx == unsafe { nil } {
+		return RebalanceStatus{}
+	}
+	b.state.mtx.lock()
+	defer {
+		b.state.mtx.unlock()
+	}
+	if !b.state.routed {
+		return RebalanceStatus{}
+	}
+	draining := count_broker_draining_inflight(b.state, b.state.router_nodes)
+	return RebalanceStatus{
+		enabled:           true
+		epoch:             b.state.router_epoch
+		prev_epoch:        b.state.router_prev_epoch
+		phase:             b.state.router_phase
+		node_count:        b.state.router_nodes.len
+		total_weight:      b.state.router_total_weight
+		draining_inflight: draining
+	}
+}
+
+// route_key_into writes the current weighted HRW target consumer_id for key into dst atomically.
+pub fn (mut b Broker) route_key_into(key string, mut dst []u8) !int {
+	if !b.initialized || b.state == unsafe { nil } || b.state.mtx == unsafe { nil } {
+		return errors.new_literal(err_uninitialized, .invalid_input, 'uninitialized broker')
+	}
+	b.state.mtx.lock()
+	defer {
+		b.state.mtx.unlock()
+	}
+	if !b.state.routed || b.state.router_nodes.len == 0 {
+		return errors.new_literal(err_router_empty, .unavailable, 'broker rendezvous routing not enabled')
+	}
+	validate_router_key(key, b.state.router_cfg.max_key_bytes)!
+	idx := hrw_select_node(b.state.router_nodes, b.state.router_cfg.hash_version, key)
+	id := b.state.router_nodes[idx].id
+	if dst.len < id.len {
+		return errors.new_literal(err_buffer_too_small, .invalid_input, 'destination buffer too small for consumer_id')
+	}
+	for i := 0; i < id.len; i++ {
+		dst[i] = id[i]
+	}
+	return id.len
+}
+
 // close marks b closed under lock, rejecting new publishes and deliveries while preserving inspection.
 pub fn (mut b Broker) close() {
 	if !b.initialized || b.state == unsafe { nil } || b.state.mtx == unsafe { nil } {
@@ -461,6 +666,7 @@ pub fn (mut b Broker) destroy() {
 	}
 	b.initialized = false
 	if b.state != unsafe { nil } {
+		free_weighted_nodes(mut b.state.router_nodes)
 		for i := 0; i < b.state.entries.len; i++ {
 			free_stored_envelope(mut b.state.entries[i])
 		}
@@ -610,6 +816,7 @@ fn find_entry_index(entries []StoredEnvelope, sequence u64) int {
 }
 
 fn move_to_dead_letter(mut state BrokerState, e_idx int) {
+	clear_envelope_owner(mut state.entries[e_idx])
 	state.entries[e_idx].state = 3
 	state.dead_letter_cnt++
 	mut dl_count := 0
@@ -629,7 +836,9 @@ fn move_to_dead_letter(mut state BrokerState, e_idx int) {
 }
 
 // try_receive delivers the next queued message matching s.topic if in_flight < prefetch.
-// Returns (Message{}, false) when no message is queued (normal absence per V6 Standard §04).
+// When weighted HRW routing is enabled on the Broker, only messages routed to s.consumer_id
+// whose key has no undrained prior-owner delivery in flight are eligible.
+// Returns (Message{}, false) when no message is eligible (normal absence per V6 Standard §04).
 pub fn (mut s Subscription) try_receive(mut ctx bctx.Context) !(Message, bool) {
 	if !s.initialized || s.state == unsafe { nil } || s.state.mtx == unsafe { nil } {
 		return errors.new_literal(err_uninitialized, .invalid_input, 'uninitialized subscription')
@@ -665,7 +874,39 @@ pub fn (mut s Subscription) try_receive(mut ctx bctx.Context) !(Message, bool) {
 	mut match_idx := -1
 	for i := 0; i < s.state.entries.len; i++ {
 		if s.state.entries[i].state == 0 && s.state.entries[i].topic == s.topic {
-			if s.state.cfg.ordering == .per_key_fifo && s.state.entries[i].partition_key != '' {
+			if s.state.routed {
+				eff_key := effective_routing_key(&s.state.entries[i])
+				target_idx := hrw_select_node(s.state.router_nodes, s.state.router_cfg.hash_version,
+					eff_key)
+				if s.state.router_nodes[target_idx].id != s.consumer_id {
+					// Under .total_fifo, never skip past the head queued message of s.topic.
+					if s.state.cfg.ordering == .total_fifo {
+						return Message{}, false
+					}
+					continue
+				}
+				// Dual-owner rebalance fence: never deliver eff_key while another consumer still holds
+				// an in-flight delivery for the same (topic, eff_key), regardless of ordering mode.
+				// Under .per_key_fifo, also block same-owner concurrent deliveries on the same eff_key
+				// (covering both explicit partition_key and empty-partition_key id fallback).
+				mut blocked := false
+				for j := 0; j < s.state.entries.len; j++ {
+					if j != i && s.state.entries[j].state == 1 && s.state.entries[j].topic == s.topic
+						&& effective_routing_key(&s.state.entries[j]) == eff_key {
+						if s.state.entries[j].owner_consumer_id != s.consumer_id
+							|| s.state.cfg.ordering == .per_key_fifo {
+							blocked = true
+							break
+						}
+					}
+				}
+				if blocked {
+					if s.state.cfg.ordering == .total_fifo {
+						return Message{}, false
+					}
+					continue
+				}
+			} else if s.state.cfg.ordering == .per_key_fifo && s.state.entries[i].partition_key != '' {
 				mut key_inflight := false
 				for j := 0; j < i; j++ {
 					if s.state.entries[j].state == 1 && s.state.entries[j].topic == s.topic
@@ -688,6 +929,11 @@ pub fn (mut s Subscription) try_receive(mut ctx bctx.Context) !(Message, bool) {
 	s.state.entries[match_idx].state = 1
 	s.state.entries[match_idx].delivery_attempt++
 	s.state.entries[match_idx].delivered_mono_ns = now_mono
+	clear_envelope_owner(mut s.state.entries[match_idx])
+	if s.state.routed {
+		s.state.entries[match_idx].owner_consumer_id = clone_str(s.consumer_id)
+		s.state.entries[match_idx].delivery_epoch = s.state.router_epoch
+	}
 	receipt := DeliveryReceipt{
 		sequence:         s.state.entries[match_idx].sequence
 		delivery_attempt: s.state.entries[match_idx].delivery_attempt
@@ -728,6 +974,7 @@ pub fn (mut s Subscription) ack(receipt DeliveryReceipt) ! {
 	free_stored_envelope(mut s.state.entries[e_idx])
 	s.state.entries.delete(e_idx)
 	s.state.acked_count++
+	maybe_complete_broker_rebalance(mut s.state)
 }
 
 // nack negatively acknowledges an exact in-flight DeliveryReceipt, requeueing up to max_redeliveries or dead-lettering.
@@ -762,8 +1009,10 @@ pub fn (mut s Subscription) nack(receipt DeliveryReceipt, action NackAction) ! {
 		|| s.state.entries[e_idx].delivery_attempt >= s.state.cfg.limits.max_redeliveries {
 		move_to_dead_letter(mut s.state, e_idx)
 	} else {
+		clear_envelope_owner(mut s.state.entries[e_idx])
 		s.state.entries[e_idx].state = 0
 	}
+	maybe_complete_broker_rebalance(mut s.state)
 }
 
 // redeliver_expired checks ack_timeout_ns on monotonic time and requeues or dead-letters expired deliveries.
@@ -794,6 +1043,7 @@ pub fn (mut s Subscription) redeliver_expired() !int {
 				s.active_receipts.delete(i)
 				if s.state.cfg.semantics != .at_most_once
 					&& s.state.entries[e_idx].delivery_attempt < s.state.cfg.limits.max_redeliveries {
+					clear_envelope_owner(mut s.state.entries[e_idx])
 					s.state.entries[e_idx].state = 0
 				} else {
 					move_to_dead_letter(mut s.state, e_idx)
@@ -801,6 +1051,9 @@ pub fn (mut s Subscription) redeliver_expired() !int {
 				transitioned++
 			}
 		}
+	}
+	if transitioned > 0 {
+		maybe_complete_broker_rebalance(mut s.state)
 	}
 	return transitioned
 }
@@ -837,11 +1090,13 @@ pub fn (mut s Subscription) close() ! {
 			if s.state.cfg.semantics == .at_most_once {
 				move_to_dead_letter(mut s.state, e_idx)
 			} else {
+				clear_envelope_owner(mut s.state.entries[e_idx])
 				s.state.entries[e_idx].state = 0
 			}
 		}
 	}
 	s.active_receipts.clear()
+	maybe_complete_broker_rebalance(mut s.state)
 }
 
 // destroy releases owned Subscription state idempotently under -gc none.
@@ -862,11 +1117,13 @@ pub fn (mut s Subscription) destroy() {
 					if s.state.cfg.semantics == .at_most_once {
 						move_to_dead_letter(mut s.state, e_idx)
 					} else {
+						clear_envelope_owner(mut s.state.entries[e_idx])
 						s.state.entries[e_idx].state = 0
 					}
 				}
 			}
 			s.active_receipts.clear()
+			maybe_complete_broker_rebalance(mut s.state)
 		}
 		if s.state.active_children > 0 {
 			s.state.active_children--
