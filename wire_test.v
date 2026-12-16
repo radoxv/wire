@@ -925,3 +925,76 @@ fn test_wire_connection_concurrent_send_recv_tsan() ! {
 	conn.close()!
 	assert conn.state() == .closed
 }
+
+fn test_wire_secure_scheme_case_insensitive_and_host_delimiter_hardening() {
+	assert is_secure_scheme_name('https')
+	assert is_secure_scheme_name('HTTPS')
+	assert is_secure_scheme_name('MqttS')
+	assert is_secure_scheme_name('CoApS')
+	assert is_secure_scheme_name('OPC.TLS')
+	assert is_secure_scheme_name('GRPCS')
+	assert is_secure_scheme_name('WSS')
+	assert is_secure_scheme_name('TLS')
+	assert is_secure_scheme_name('DTLS')
+	assert !is_secure_scheme_name('http')
+	assert !is_secure_scheme_name('HTTP')
+	assert !is_secure_scheme_name('opc.tcp')
+
+	schemes := ['https', 'http']
+	defer {
+		unsafe { (&array(&schemes)).free() }
+	}
+	bad_uris := [
+		'https://evil.test\\good.test:443/v1',
+		'https://foo[bar]:443/v1',
+		'https://foo]bar:443/v1',
+	]
+	defer {
+		unsafe { (&array(&bad_uris)).free() }
+	}
+	for bad_uri in bad_uris {
+		if mut ep := parse_endpoint(bad_uri, schemes, 256) {
+			ep.destroy()
+			assert false
+		} else {
+			assert errors.code_of(err) == err_invalid_uri
+			errors.destroy_error(err)
+		}
+	}
+
+	// Nil capability pointer in Endpoint.authorize_egress must fail closed with err_egress_denied.
+	mut mc, clk := make_test_clock() or {
+		errors.destroy_error(err)
+		assert false
+		return
+	}
+	defer {
+		mc.destroy()
+	}
+	mut ep_ok := parse_endpoint('https://api.acme.test:443/v1', schemes, 256) or {
+		errors.destroy_error(err)
+		assert false
+		Endpoint{}
+	}
+	defer {
+		ep_ok.destroy()
+	}
+	mut reg := capabilities.new_registry(capabilities.RegistryConfig{
+		max_capabilities:     4
+		max_delegation_depth: 2
+		clock:                clk
+	}) or {
+		errors.destroy_error(err)
+		assert false
+		return
+	}
+	defer {
+		reg.destroy()
+	}
+	if _ := ep_ok.authorize_egress(mut reg, unsafe { nil }) {
+		assert false
+	} else {
+		assert errors.code_of(err) == err_egress_denied
+		errors.destroy_error(err)
+	}
+}

@@ -584,3 +584,100 @@ fn test_client_dtls_gating_and_operations() ! {
 	unsafe { (&array(&schemes)).free() }
 	mc.destroy()
 }
+
+fn mock_coap_unset_response(self voidptr, mut ctx bctx.Context, ep &wire.Endpoint, tls &wire.TlsPolicy, req &Request, limits CoapLimits) !Response {
+	_ = self
+	_ = ctx
+	_ = ep
+	_ = tls
+	_ = limits
+	mut owned_tok := clone_bytes(req.token)
+	mut owned_pay := []u8{len: 4, init: u8(0x55)}
+	return Response{
+		msg_type: .unset
+		code:     code_content
+		token:    owned_tok
+		payload:  owned_pay
+		owned:    true
+	}
+}
+
+fn test_coap_client_rejects_unset_response_msg_type() ! {
+	mut mc := clock.new_manual_clock(clock.from_v_time(time.unix(1700000000), .manual)!, 1_000_000)!
+	defer {
+		mc.destroy()
+	}
+	clk_ref := observe.manual_clock_ref(mc)!
+	schemes := ['coaps']
+	defer {
+		unsafe { (&array(&schemes)).free() }
+	}
+	mut ep_sec := wire.parse_endpoint('coaps://sensor.local:5684/temp', schemes, 256)!
+	defer {
+		ep_sec.destroy()
+	}
+	mut client := new_client(ClientConfig{
+		endpoint:           ep_sec
+		tls:                wire.TlsPolicy{
+			mode:            .verify_strict
+			min_version:     .tls_1_3
+			verify_hostname: true
+			trust_store_id:  'iot-ca'
+		}
+		security_policy:    .require_dtls
+		limits:             default_limits()
+		observe_max_age_ns: 10_000_000_000
+		clock:              clk_ref
+	}, CoapTransportRef{
+		self:          unsafe { nil }
+		exchange_fn:   mock_coap_unset_response
+		supports_dtls: true
+		name:          'unset-resp-coap'
+	})!
+	defer {
+		client.destroy()
+	}
+	mut ctx := bctx.background()
+	// Local rejection on oversized token must not advance next_msg_id.
+	msg_id_before := client.next_msg_id
+	mut too_long_tok := []u8{len: 9, init: u8(0xaa)}
+	defer {
+		unsafe { too_long_tok.free() }
+	}
+	if mut r_tok := client.get(mut ctx, '/temp', too_long_tok) {
+		r_tok.destroy()
+		assert false
+	} else {
+		assert errors.code_of(err) == err_invalid_token
+		errors.destroy_error(err)
+	}
+	assert client.next_msg_id == msg_id_before
+	if mut h_tok := client.observe(mut ctx, '/temp', too_long_tok) {
+		h_tok.destroy()
+		assert false
+	} else {
+		assert errors.code_of(err) == err_invalid_token
+		errors.destroy_error(err)
+	}
+	assert client.next_msg_id == msg_id_before
+
+	// Transport returning msg_type == .unset with allocated token/payload fails closed with 0 leaks.
+	tok := [u8(0x01), 0x02]
+	defer {
+		unsafe { tok.free() }
+	}
+	if mut resp := client.get(mut ctx, '/temp', tok) {
+		resp.destroy()
+		assert false
+	} else {
+		assert errors.code_of(err) == err_malformed_packet
+		errors.destroy_error(err)
+	}
+	if mut resp_empty := client.get(mut ctx, '/temp', []u8{}) {
+		resp_empty.destroy()
+		assert false
+	} else {
+		assert errors.code_of(err) == err_malformed_packet
+		errors.destroy_error(err)
+	}
+}

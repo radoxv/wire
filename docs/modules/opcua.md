@@ -43,5 +43,6 @@ namespace-scoped `NodeRef`, `DataValue` preserving full 32-bit OPC UA
 
 ## Invariants & Boundaries
 
+- `ClientConfig.validate` forbids `.none_insecure` `TrustPolicy` on secure endpoint schemes (`opc.tls://`), and `Client.subscribe` enforces `revised_lifetime_count >= 3 * revised_max_keep_alive_count` on server-revised subscriptions (compensating rejected non-zero subscription IDs via `unsubscribe_fn`).
 - `DataValue` never coerces `.uncertain` or `.bad` OPC UA status codes into silent zero values; callers inspect `severity()` / `is_good()`.
 - `Subscription.record_notification` explicitly classifies `.in_order`, `.duplicate_or_stale`, and `.gap_detected` and accumulates missed sequence counts.

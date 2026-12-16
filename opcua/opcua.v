@@ -509,6 +509,9 @@ pub fn (c ClientConfig) validate() ! {
 		return errors.new_literal(err_invalid_config, .invalid_input, 'invalid opcua endpoint')
 	}
 	c.trust.validate()!
+	if c.endpoint.is_secure_scheme() && c.trust.security_mode == .none_insecure {
+		return errors.new_literal(err_insecure_policy, .conflict, 'secure opcua endpoint scheme forbids none_insecure security mode')
+	}
 	c.reconnect.validate() or {
 		errors.destroy_error(err)
 		return errors.new_literal(err_invalid_config, .invalid_input, 'invalid opcua reconnect policy')
@@ -613,6 +616,9 @@ pub fn (mut c Client) read(mut ctx bctx.Context, node &NodeRef) !DataValue {
 		return errors.new_literal(err_uninitialized, .invalid_input, 'uninitialized opcua client')
 	}
 	check_opcua_ctx(&ctx)!
+	if node == unsafe { nil } {
+		return errors.new_literal(err_invalid_node, .invalid_input, 'nil opcua node ref')
+	}
 	node.validate()!
 	c.mtx.lock()
 	if !c.connected {
@@ -654,7 +660,13 @@ pub fn (mut c Client) subscribe(mut ctx bctx.Context, sub_cfg SubscriptionConfig
 		return errors.new_literal(err_provider_failed, .unavailable, 'opcua provider subscribe failed')
 	}
 	if rev.subscription_id == 0 || rev.revised_publishing_interval_ms == 0
-		|| rev.revised_max_keep_alive_count == 0 || rev.revised_lifetime_count == 0 {
+		|| rev.revised_max_keep_alive_count == 0 || rev.revised_lifetime_count == 0
+		|| u64(rev.revised_lifetime_count) < u64(rev.revised_max_keep_alive_count) * 3 {
+		if rev.subscription_id != 0 {
+			provider.unsubscribe_fn(provider.self, mut ctx, rev.subscription_id) or {
+				errors.destroy_error(err)
+			}
+		}
 		return errors.new_literal(err_invalid_config, .invalid_input, 'invalid revised opcua subscription parameters')
 	}
 	return Subscription{

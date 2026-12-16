@@ -4,6 +4,15 @@ All notable changes to `radoxv/wire` are documented in this file.
 
 ## [Unreleased]
 
+- **Hardening (`wire`, `wire.http`, `wire.coap`, `wire.ble`, `wire.opcua`, `wire.discovery`, `wire.can`, `wire.modbus`, `wire.timesync`, `wire.messaging`):**
+  - `wire.http`: deep-clone `cfg.tls.trust_store_id` (fixing a `-gc none` heap-use-after-free when callers free dynamic TLS config strings before `Client.send`) and `transport.name` in `http.new_client` with matching teardown in `Client.destroy`; enforce `parse_content_length` in `validate_header_set` (closing malformed, comma-smuggled, and `u64`-overflowing `Content-Length` headers on responses), enforce method/status-aware `Content-Length` agreement on buffered responses and error-atomic `Content-Length` bounds on streaming `Response.read_body_into` reads (preserving bodyless `HEAD`/`1xx`/`204`/`304` semantics), strip body-describing headers (`Transfer-Encoding`, `Content-Encoding`, `Content-Language`, `Content-Location`, `Trailer`) on `303 See Other` rewrites, and fail closed on `nil` `Request` pointers in `Client.send` and `Server.dispatch`.
+  - `wire`: make `is_secure_scheme_name` ASCII case-insensitive as documented, reject `[`, `]`, and `\` delimiters in non-IPv6 URI hosts in `parse_endpoint`, and fail closed on `nil` capability pointers in `Endpoint.authorize_egress`.
+  - `wire.opcua`: reject `.none_insecure` `TrustPolicy` on secure endpoint schemes (`opc.tls://`), enforce `revised_lifetime_count >= 3 * revised_max_keep_alive_count` on server-revised subscriptions with best-effort `unsubscribe_fn` rollback for rejected non-zero subscription IDs, and fail closed on `nil` `NodeRef` in `Client.read`.
+  - `wire.coap`: fail closed with `err_malformed_packet` if a transport returns a `Response` with `msg_type == .unset` (destroying owned buffers), and validate token length before advancing `next_msg_id` in `Client.get` and `Client.observe`.
+  - `wire.ble`: reject non-zero trailing bytes after a `0x00` BLE advertisement length terminator per Bluetooth Core Spec Vol 3 Part C §11.
+  - `wire.discovery`, `wire.can`, `wire.modbus`, `wire.timesync`: align discovery host bracket/backslash validation with `wire.parse_endpoint` and fail closed on `nil` pointer inputs (`Service`, `Frame`, `RegisterMap`, `TimeSample`).
+  - `wire.messaging`: synchronize `routed_rebal_worker` startup and deterministic in-flight rebalance overlap (`live_rebal_ok > 0`) with an independent delivery-progress watchdog in `messaging/messaging_test.v` to prevent scheduling flakes on `assert ra.rebal_ok > 0` under CPU contention while proving live concurrent rebalance.
+
 ## 0.3.0
 
 - **`wire.messaging` (`messaging/rendezvous.v`, `messaging/messaging.v`):**

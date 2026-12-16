@@ -242,12 +242,13 @@ mut:
 	initialized bool
 }
 
-fn validate_header_set(headers []Header, limits HttpLimits) ! {
+fn validate_header_set(headers []Header, limits HttpLimits) !(bool, u64) {
 	if headers.len > limits.max_headers {
 		return errors.new_literal(err_limit_exceeded, .limit_exceeded, 'headers exceed max_headers')
 	}
 	mut total_bytes := 0
 	mut seen_cl := false
+	mut cl_num := u64(0)
 	mut seen_te := false
 	for h in headers {
 		h.validate()!
@@ -259,6 +260,7 @@ fn validate_header_set(headers []Header, limits HttpLimits) ! {
 			if seen_cl || seen_te {
 				return errors.new_literal(err_invalid_header, .invalid_input, 'conflicting Content-Length header')
 			}
+			cl_num = parse_content_length(h.value)!
 			seen_cl = true
 		} else if ascii_eq_ci(h.name, 'Transfer-Encoding') {
 			if seen_cl {
@@ -267,6 +269,7 @@ fn validate_header_set(headers []Header, limits HttpLimits) ! {
 			seen_te = true
 		}
 	}
+	return seen_cl, cl_num
 }
 
 fn clone_headers_owned(headers []Header) []Header {
@@ -331,13 +334,32 @@ fn parse_content_length(val string) !u64 {
 	return n
 }
 
-fn validate_and_cap_response(mut resp Response, limits HttpLimits) ! {
+fn response_allows_bodyless_content_length(req_method Method, status_code u16) bool {
+	return req_method == .head || status_code == 304 || status_code < 200 || status_code == 204
+}
+
+fn validate_and_cap_response(mut resp Response, req_method Method, limits HttpLimits) ! {
 	if !resp.initialized || resp.status_code < 100 || resp.status_code > 599 {
 		return errors.new_literal(err_invalid_config, .invalid_input, 'invalid response from provider or handler')
 	}
-	validate_header_set(resp.headers, limits)!
+	has_cl, cl_num := validate_header_set(resp.headers, limits)!
 	if u64(resp.body.len) > limits.max_body_bytes {
 		return errors.new_literal(err_limit_exceeded, .limit_exceeded, 'response body exceeds max_body_bytes')
+	}
+	bodyless_ok := response_allows_bodyless_content_length(req_method, resp.status_code)
+	if !resp.has_stream {
+		if has_cl && (resp.body.len > 0 || !bodyless_ok) && cl_num != u64(resp.body.len) {
+			return errors.new_literal(err_invalid_header, .invalid_input, 'Content-Length does not match response body length')
+		}
+	} else if bodyless_ok {
+		resp.has_content_length = true
+		resp.content_length = 0
+	} else {
+		resp.has_content_length = has_cl
+		resp.content_length = cl_num
+		if has_cl && cl_num > limits.max_body_bytes {
+			return errors.new_literal(err_limit_exceeded, .limit_exceeded, 'streaming response Content-Length exceeds max_body_bytes')
+		}
 	}
 	if resp.max_body_bytes > limits.max_body_bytes {
 		resp.max_body_bytes = limits.max_body_bytes
@@ -455,15 +477,12 @@ pub fn (r &Request) validate(limits HttpLimits) ! {
 			return errors.new_literal(err_invalid_config, .invalid_input, 'invalid byte in http request uri')
 		}
 	}
-	validate_header_set(r.headers, limits)!
+	has_cl, cl_num := validate_header_set(r.headers, limits)!
 	if u64(r.body.len) > limits.max_body_bytes {
 		return errors.new_literal(err_limit_exceeded, .limit_exceeded, 'request body exceeds max_body_bytes')
 	}
-	if cl_val := r.header_value('Content-Length') {
-		cl_num := parse_content_length(cl_val)!
-		if cl_num != u64(r.body.len) {
-			return errors.new_literal(err_invalid_header, .invalid_input, 'Content-Length does not match request body length')
-		}
+	if has_cl && cl_num != u64(r.body.len) {
+		return errors.new_literal(err_invalid_header, .invalid_input, 'Content-Length does not match request body length')
 	}
 }
 
@@ -511,14 +530,16 @@ pub struct Response {
 pub:
 	status_code u16
 mut:
-	headers        []Header
-	body           []u8
-	stream_reader  BodyReaderRef
-	has_stream     bool
-	read_offset    int
-	max_body_bytes u64
-	bytes_read     u64
-	initialized    bool
+	headers            []Header
+	body               []u8
+	stream_reader      BodyReaderRef
+	has_stream         bool
+	has_content_length bool
+	content_length     u64
+	read_offset        int
+	max_body_bytes     u64
+	bytes_read         u64
+	initialized        bool
 }
 
 // new_response constructs a validated in-memory owned Response against limits.
@@ -527,16 +548,21 @@ pub fn new_response(status_code u16, headers []Header, body []u8, limits HttpLim
 	if status_code < 100 || status_code > 599 {
 		return errors.new_literal(err_invalid_config, .invalid_input, 'invalid http status code')
 	}
-	validate_header_set(headers, limits)!
+	has_cl, cl_num := validate_header_set(headers, limits)!
 	if u64(body.len) > limits.max_body_bytes {
 		return errors.new_literal(err_limit_exceeded, .limit_exceeded, 'response body exceeds max_body_bytes')
 	}
+	if body.len > 0 && has_cl && cl_num != u64(body.len) {
+		return errors.new_literal(err_invalid_header, .invalid_input, 'Content-Length does not match response body length')
+	}
 	return Response{
-		status_code:    status_code
-		headers:        clone_headers_owned(headers)
-		body:           clone_bytes(body)
-		max_body_bytes: limits.max_body_bytes
-		initialized:    true
+		status_code:        status_code
+		headers:            clone_headers_owned(headers)
+		body:               clone_bytes(body)
+		has_content_length: has_cl
+		content_length:     cl_num
+		max_body_bytes:     limits.max_body_bytes
+		initialized:        true
 	}
 }
 
@@ -547,14 +573,17 @@ pub fn new_streaming_response(status_code u16, headers []Header, reader BodyRead
 	if status_code < 100 || status_code > 599 {
 		return errors.new_literal(err_invalid_config, .invalid_input, 'invalid http status code')
 	}
-	validate_header_set(headers, limits)!
+	has_cl, cl_num := validate_header_set(headers, limits)!
+	bodyless_status := status_code == 304 || status_code < 200 || status_code == 204
 	return Response{
-		status_code:    status_code
-		headers:        clone_headers_owned(headers)
-		stream_reader:  reader
-		has_stream:     true
-		max_body_bytes: limits.max_body_bytes
-		initialized:    true
+		status_code:        status_code
+		headers:            clone_headers_owned(headers)
+		stream_reader:      reader
+		has_stream:         true
+		has_content_length: if bodyless_status { true } else { has_cl }
+		content_length:     if bodyless_status { u64(0) } else { cl_num }
+		max_body_bytes:     limits.max_body_bytes
+		initialized:        true
 	}
 }
 
@@ -623,12 +652,22 @@ pub fn (mut r Response) read_body_into(mut ctx bctx.Context, mut dst []u8) !(int
 		eof := r.read_offset >= r.body.len
 		return to_copy, eof
 	}
-	remaining := if r.max_body_bytes > r.bytes_read {
+	remaining_limit := if r.max_body_bytes > r.bytes_read {
 		r.max_body_bytes - r.bytes_read
 	} else {
 		u64(0)
 	}
-	probe_cap := if remaining == max_u64 { max_u64 } else { remaining + 1 }
+	remaining_cl := if r.has_content_length {
+		if r.content_length > r.bytes_read {
+			r.content_length - r.bytes_read
+		} else {
+			u64(0)
+		}
+	} else {
+		max_u64
+	}
+	effective_rem := if remaining_limit < remaining_cl { remaining_limit } else { remaining_cl }
+	probe_cap := if effective_rem == max_u64 { max_u64 } else { effective_rem + 1 }
 	stage_len := if u64(dst.len) < probe_cap { dst.len } else { int(probe_cap) }
 	mut scratch := []u8{len: stage_len}
 	defer {
@@ -650,8 +689,16 @@ pub fn (mut r Response) read_body_into(mut ctx bctx.Context, mut dst []u8) !(int
 	if n < 0 || n > stage_len {
 		return errors.new_literal(err_provider_failed, .unavailable, 'body stream reader returned invalid byte count')
 	}
-	if u64(n) > remaining {
+	if u64(n) > remaining_limit {
 		return errors.new_literal(err_limit_exceeded, .limit_exceeded, 'streaming response body exceeds max_body_bytes')
+	}
+	if r.has_content_length {
+		if u64(n) > remaining_cl {
+			return errors.new_literal(err_invalid_header, .invalid_input, 'streaming response body exceeds declared Content-Length')
+		}
+		if eof && (r.bytes_read + u64(n)) != r.content_length {
+			return errors.new_literal(err_invalid_header, .invalid_input, 'streaming response ended before declared Content-Length')
+		}
 	}
 	if n > 0 {
 		unsafe { vmemcpy(dst.data, scratch.data, n) }
@@ -814,7 +861,10 @@ fn strip_cross_origin_headers(mut req Request) {
 fn strip_303_headers(mut req Request) {
 	for i := req.headers.len - 1; i >= 0; i-- {
 		name := req.headers[i].name
-		if ascii_eq_ci(name, 'Content-Length') || ascii_eq_ci(name, 'Content-Type') {
+		if ascii_eq_ci(name, 'Content-Length') || ascii_eq_ci(name, 'Content-Type')
+			|| ascii_eq_ci(name, 'Transfer-Encoding') || ascii_eq_ci(name, 'Content-Encoding')
+			|| ascii_eq_ci(name, 'Content-Language') || ascii_eq_ci(name, 'Content-Location')
+			|| ascii_eq_ci(name, 'Trailer') {
 			mut h := req.headers[i]
 			h.destroy()
 			req.headers.delete(i)
@@ -836,8 +886,28 @@ pub fn new_client(cfg ClientConfig, transport HttpTransportRef) !Client {
 	mut mws := []MiddlewareEntry{cap: mw_cap}
 	unsafe { mws.flags.set(.noslices) }
 	return Client{
-		cfg:         cfg
-		transport:   transport
+		cfg:         ClientConfig{
+			limits:          cfg.limits
+			tls:             wire.TlsPolicy{
+				mode:                cfg.tls.mode
+				min_version:         cfg.tls.min_version
+				verify_hostname:     cfg.tls.verify_hostname
+				require_client_cert: cfg.tls.require_client_cert
+				trust_store_id:      clone_str(cfg.tls.trust_store_id)
+			}
+			redirect_policy: cfg.redirect_policy
+			retry_mode:      cfg.retry_mode
+			retry_policy:    cfg.retry_policy
+			plaintext:       cfg.plaintext
+			max_middlewares: cfg.max_middlewares
+			clock:           cfg.clock
+		}
+		transport:   HttpTransportRef{
+			self:          transport.self
+			round_trip_fn: transport.round_trip_fn
+			supports_tls:  transport.supports_tls
+			name:          clone_str(transport.name)
+		}
 		middlewares: mws
 		mtx:         mtx
 		initialized: true
@@ -888,6 +958,9 @@ pub fn (mut c Client) send(mut ctx bctx.Context, req &Request) !Response {
 		return errors.new_literal(err_uninitialized, .invalid_input, 'uninitialized http client')
 	}
 	ctx.check() or { return map_ctx_err(err) }
+	if req == unsafe { nil } {
+		return errors.new_literal(err_uninitialized, .invalid_input, 'nil http request')
+	}
 	req.validate(c.cfg.limits)!
 	c.mtx.lock()
 	cfg := c.cfg
@@ -1072,7 +1145,7 @@ pub fn (mut c Client) send(mut ctx bctx.Context, req &Request) !Response {
 				return errors.new_literal(err_provider_failed, .unavailable, 'http transport round trip failed')
 			}
 
-			validate_and_cap_response(mut attempt_resp, cfg.limits) or {
+			validate_and_cap_response(mut attempt_resp, work_req.method, cfg.limits) or {
 				attempt_resp.destroy()
 				unsafe {
 					free(tls_box)
@@ -1285,6 +1358,8 @@ pub fn (mut c Client) destroy() {
 		return
 	}
 	c.initialized = false
+	free_str_only(c.cfg.tls.trust_store_id)
+	free_str_only(c.transport.name)
 	if c.middlewares.cap > 0 {
 		unsafe { c.middlewares.free() }
 	}
@@ -1441,6 +1516,9 @@ pub fn (mut s Server) dispatch(mut ctx bctx.Context, req &Request) !Response {
 		return errors.new_literal(err_uninitialized, .invalid_input, 'uninitialized http server')
 	}
 	ctx.check() or { return map_ctx_err(err) }
+	if req == unsafe { nil } {
+		return errors.new_literal(err_uninitialized, .invalid_input, 'nil http request')
+	}
 	req.validate(s.cfg.limits)!
 	r_start, r_end := extract_route_range(req.uri)
 
@@ -1474,7 +1552,7 @@ pub fn (mut s Server) dispatch(mut ctx bctx.Context, req &Request) !Response {
 		s.mtx.unlock()
 	}
 	mut resp := matched.handler(mut ctx, req, matched.user_data)!
-	validate_and_cap_response(mut resp, s.cfg.limits) or {
+	validate_and_cap_response(mut resp, req.method, s.cfg.limits) or {
 		resp.destroy()
 		return err
 	}

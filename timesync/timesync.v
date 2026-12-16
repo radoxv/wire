@@ -126,6 +126,9 @@ pub fn new_time_sample(sample TimeSample) !TimeSample {
 
 // validate verifies protocol-to-domain binding (ntp_v4->wall_utc, ptp_v2->tai_ptp), source_id, stratum, and monotonicity.
 pub fn (s &TimeSample) validate() ! {
+	if s == unsafe { nil } {
+		return errors.new_literal(err_invalid_sample, .invalid_input, 'nil timesync sample')
+	}
 	validate_sample_val(*s)!
 }
 
@@ -168,6 +171,9 @@ pub:
 // compute_offset computes exact overflow-checked 4-timestamp NTP/PTP offset, RTT, and uncertainty.
 // Fails closed with err_negative_rtt if server residency exceeds client span, or err_overflow on i64 overflow.
 pub fn compute_offset(sample &TimeSample) !ClockOffset {
+	if sample == unsafe { nil } {
+		return errors.new_literal(err_invalid_sample, .invalid_input, 'nil timesync sample')
+	}
 	return compute_offset_val(*sample)
 }
 
@@ -360,6 +366,9 @@ pub fn (mut s Synchronizer) poll(mut ctx bctx.Context) !SyncStatus {
 
 // ingest_sample validates protocol/domain, step, and uncertainty limits and updates state atomically.
 pub fn (mut s Synchronizer) ingest_sample(sample &TimeSample) !SyncStatus {
+	if sample == unsafe { nil } {
+		return errors.new_literal(err_invalid_sample, .invalid_input, 'nil timesync sample')
+	}
 	return s.ingest_sample_val(*sample)
 }
 

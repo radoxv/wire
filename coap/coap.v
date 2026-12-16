@@ -888,6 +888,10 @@ fn (mut c Client) send_fields(mut ctx bctx.Context, msg_type MessageType, method
 	if ex_err := call_coap_exchange(tr, mut ctx, &c.cfg.endpoint, &c.cfg.tls, req, limits, mut resp) {
 		return map_coap_transport_err(ex_err)
 	}
+	if resp.msg_type == .unset {
+		resp.destroy()
+		return errors.new_literal(err_malformed_packet, .corrupt, 'coap response msg_type must not be unset')
+	}
 	if !bytes_equal(token, resp.token) {
 		resp.destroy()
 		return errors.new_literal(err_invalid_token, .invalid_input, 'coap response token mismatch')
@@ -920,6 +924,9 @@ pub fn (mut c Client) get(mut ctx bctx.Context, uri_path string, token []u8) !Re
 	check_coap_ctx(&ctx)!
 	if uri_path == '' {
 		return errors.new_literal(err_invalid_config, .invalid_input, 'coap uri_path must not be empty')
+	}
+	if token.len > c.cfg.limits.max_token_bytes || token.len > max_rfc_token_bytes {
+		return errors.new_literal(err_invalid_token, .invalid_input, 'coap request token exceeds limit')
 	}
 	msg_id := c.next_message_id()
 	return c.send_fields(mut ctx, .confirmable, .get, msg_id, token, uri_path, []CoapOption{},
@@ -959,6 +966,9 @@ pub fn (mut c Client) observe(mut ctx bctx.Context, uri_path string, token []u8)
 	check_coap_ctx(&ctx)!
 	if uri_path == '' {
 		return errors.new_literal(err_invalid_config, .invalid_input, 'coap uri_path must not be empty')
+	}
+	if token.len > c.cfg.limits.max_token_bytes || token.len > max_rfc_token_bytes {
+		return errors.new_literal(err_invalid_token, .invalid_input, 'coap request token exceeds limit')
 	}
 	msg_id := c.next_message_id()
 	mut resp := c.send_fields(mut ctx, .confirmable, .get, msg_id, token, uri_path,

@@ -375,7 +375,7 @@ pub fn (m &RegisterMap) lookup(name string) ?RegisterSpec {
 // decode_register_value decodes raw_regs according to the named RegisterSpec, applying word order,
 // linear scale/offset, and finite-result overflow checks. Caller calls destroy() on returned RegisterValue.
 pub fn decode_register_value(m &RegisterMap, name string, raw_regs []u16, quality hal.SampleQuality) !RegisterValue {
-	if !m.initialized {
+	if m == unsafe { nil } || !m.initialized {
 		return errors.new_literal(err_uninitialized, .invalid_input, 'uninitialized modbus register map')
 	}
 	if quality == .unset {
@@ -533,7 +533,7 @@ pub fn new_client(cfg ClientConfig, provider ModbusProviderRef) !Client {
 
 // read_register reads and decodes the named register from reg_map through provider.
 pub fn (mut c Client) read_register(mut ctx bctx.Context, reg_map &RegisterMap, name string) !RegisterValue {
-	if !c.initialized || !reg_map.initialized {
+	if !c.initialized || reg_map == unsafe { nil } || !reg_map.initialized {
 		return errors.new_literal(err_uninitialized, .invalid_input, 'uninitialized modbus client or register map')
 	}
 	ctx.check() or {

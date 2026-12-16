@@ -455,3 +455,182 @@ fn test_opcua_client_lifecycle_and_cert_pin() {
 	client.destroy()
 	client.destroy()
 }
+
+struct BadRevisedOpcuaProvider {
+mut:
+	server_digest     inspect.Digest
+	revised_sub_id    u32
+	revised_keepalive u32
+	revised_lifetime  u32
+	unsubscribe_calls int
+	last_unsub_id     u32
+}
+
+fn bad_revised_connect(self voidptr, mut ctx bctx.Context, ep &wire.Endpoint, policy &TrustPolicy) !inspect.Digest {
+	_ = ctx
+	_ = ep
+	_ = policy
+	st := unsafe { &BadRevisedOpcuaProvider(self) }
+	return st.server_digest
+}
+
+fn bad_revised_subscribe(self voidptr, mut ctx bctx.Context, cfg SubscriptionConfig) !RevisedSubscription {
+	_ = ctx
+	st := unsafe { &BadRevisedOpcuaProvider(self) }
+	return RevisedSubscription{
+		subscription_id:                st.revised_sub_id
+		revised_publishing_interval_ms: cfg.publishing_interval_ms
+		revised_max_keep_alive_count:   st.revised_keepalive
+		revised_lifetime_count:         st.revised_lifetime
+	}
+}
+
+fn bad_revised_unsubscribe(self voidptr, mut ctx bctx.Context, sub_id u32) ! {
+	_ = ctx
+	mut st := unsafe { &BadRevisedOpcuaProvider(self) }
+	st.unsubscribe_calls++
+	st.last_unsub_id = sub_id
+}
+
+fn bad_revised_close(self voidptr) ! {
+	_ = self
+}
+
+fn test_opcua_secure_scheme_downgrade_revised_sub_and_nil_node_hardening() ! {
+	mut mc := clock.new_manual_clock(clock.from_v_time(time.unix(1700000000), .manual)!, 0)!
+	defer {
+		mc.destroy()
+	}
+	clk_ref := observe.manual_clock_ref(mc)!
+
+	// 1. opc.tls:// endpoint with .none_insecure TrustPolicy fails closed via both validate() and new_client();
+	//    positive control: opc.tcp:// with .none_insecure remains accepted.
+	tls_schemes := ['opc.tls']
+	defer {
+		unsafe { (&array(&tls_schemes)).free() }
+	}
+	mut ep_tls := wire.parse_endpoint('opc.tls://plc.local:4843/UA', tls_schemes, 128)!
+	defer {
+		ep_tls.destroy()
+	}
+	mut ep_tcp := make_test_endpoint()!
+	defer {
+		ep_tcp.destroy()
+	}
+	bad_tls_cfg := ClientConfig{
+		endpoint:          ep_tls
+		trust:             TrustPolicy{
+			security_mode:     .none_insecure
+			cert_verification: .none_insecure
+		}
+		reconnect:         wire.ReconnectPolicy{
+			mode: .never
+		}
+		max_payload_bytes: 64
+		clock:             clk_ref
+	}
+	if _ := bad_tls_cfg.validate() {
+		assert false
+	} else {
+		assert errors.code_of(err) == err_insecure_policy
+		errors.destroy_error(err)
+	}
+	d1 := make_test_digest(7)
+	mut prov_state := BadRevisedOpcuaProvider{
+		server_digest:     d1
+		revised_sub_id:    9
+		revised_keepalive: 5
+		revised_lifetime:  14
+	}
+	prov_ref := OpcuaProviderRef{
+		self:           &prov_state
+		connect_fn:     bad_revised_connect
+		read_fn:        mock_opcua_read
+		subscribe_fn:   bad_revised_subscribe
+		unsubscribe_fn: bad_revised_unsubscribe
+		close_fn:       bad_revised_close
+		name:           'mock-opcua-hardening'
+	}
+	if mut bad_c := new_client(bad_tls_cfg, prov_ref) {
+		bad_c.destroy()
+		assert false
+	} else {
+		assert errors.code_of(err) == err_insecure_policy
+		errors.destroy_error(err)
+	}
+	mut tcp_plain_c := new_client(ClientConfig{
+		endpoint:          ep_tcp
+		trust:             TrustPolicy{
+			security_mode:     .none_insecure
+			cert_verification: .none_insecure
+		}
+		reconnect:         wire.ReconnectPolicy{
+			mode: .never
+		}
+		max_payload_bytes: 64
+		clock:             clk_ref
+	}, prov_ref)!
+	tcp_plain_c.destroy()
+
+	// 2. Server-revised subscription violating lifetime >= 3 * keep_alive (including u32-widening boundary)
+	//    must reject AND roll back the server-side subscription via unsubscribe_fn; nil NodeRef fails closed.
+	mut client := new_client(ClientConfig{
+		endpoint:          ep_tls
+		trust:             TrustPolicy{
+			security_mode:      .sign_and_encrypt
+			security_policy:    .basic256sha256
+			cert_verification:  .pinned_sha256
+			server_cert_sha256: d1
+		}
+		reconnect:         wire.ReconnectPolicy{
+			mode: .never
+		}
+		max_payload_bytes: 64
+		clock:             clk_ref
+	}, prov_ref)!
+	defer {
+		client.destroy()
+	}
+	mut ctx := bctx.background()
+	client.connect(mut ctx)!
+
+	if mut bad_sub := client.subscribe(mut ctx, SubscriptionConfig{
+		publishing_interval_ms: 250
+		max_keep_alive_count:   5
+		lifetime_count:         15
+	})
+	{
+		bad_sub.destroy()
+		assert false
+	} else {
+		assert errors.code_of(err) == err_invalid_config
+		errors.destroy_error(err)
+	}
+	assert prov_state.unsubscribe_calls == 1 && prov_state.last_unsub_id == 9
+
+	// Wide u32 boundary: 3 * 0x80000000 overflows u32 to 0x80000000 if un-widened, but u64 widening catches it.
+	prov_state.revised_sub_id = 12
+	prov_state.revised_keepalive = u32(0x80000000)
+	prov_state.revised_lifetime = u32(0xffffffff)
+	if mut bad_wide := client.subscribe(mut ctx, SubscriptionConfig{
+		publishing_interval_ms: 250
+		max_keep_alive_count:   5
+		lifetime_count:         15
+	})
+	{
+		bad_wide.destroy()
+		assert false
+	} else {
+		assert errors.code_of(err) == err_invalid_config
+		errors.destroy_error(err)
+	}
+	assert prov_state.unsubscribe_calls == 2 && prov_state.last_unsub_id == 12
+
+	if mut dv_nil := client.read(mut ctx, unsafe { nil }) {
+		dv_nil.destroy()
+		assert false
+	} else {
+		assert errors.code_of(err) == err_invalid_node
+		errors.destroy_error(err)
+	}
+}

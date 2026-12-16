@@ -1482,14 +1482,18 @@ fn test_broker_routed_total_fifo_and_none_ordered_migration_fence() ! {
 
 struct RoutedTsanShared {
 mut:
-	mtx            &sync.Mutex = unsafe { nil }
-	active_owner   []int
-	last_acked_seq []u64
-	total_acked    int
-	target_total   int
-	aborted        bool
-	dual_owner_err bool
-	fifo_order_err bool
+	mtx                &sync.Mutex = unsafe { nil }
+	active_owner       []int
+	last_acked_seq     []u64
+	total_acked        int
+	target_total       int
+	in_flight_active   int
+	rebal_ready        bool
+	holding_overlap    bool
+	overlap_rebal_done bool
+	aborted            bool
+	dual_owner_err     bool
+	fifo_order_err     bool
 }
 
 struct RoutedPubArgs {
@@ -1509,10 +1513,11 @@ mut:
 
 struct RoutedRebalArgs {
 mut:
-	broker    &Broker           = unsafe { nil }
-	shared_st &RoutedTsanShared = unsafe { nil }
-	rebal_ok  int
-	ok        bool
+	broker        &Broker           = unsafe { nil }
+	shared_st     &RoutedTsanShared = unsafe { nil }
+	rebal_ok      int
+	live_rebal_ok int
+	ok            bool
 }
 
 fn routed_tsan_key_idx(k string) int {
@@ -1595,6 +1600,7 @@ fn routed_sub_worker(args &RoutedSubArgs) {
 		if has {
 			ki := routed_tsan_key_idx(msg.partition_key)
 			seq := msg.receipt.sequence
+			mut held_overlap := false
 			a.shared_st.mtx.lock()
 			if a.shared_st.active_owner[ki] != -1 {
 				a.shared_st.dual_owner_err = true
@@ -1603,13 +1609,43 @@ fn routed_sub_worker(args &RoutedSubArgs) {
 				a.shared_st.fifo_order_err = true
 			}
 			a.shared_st.active_owner[ki] = a.consumer_no
+			a.shared_st.in_flight_active++
+			if !a.shared_st.overlap_rebal_done && !a.shared_st.holding_overlap {
+				a.shared_st.holding_overlap = true
+				held_overlap = true
+			}
 			a.shared_st.mtx.unlock()
 
-			// Simulate brief work while holding key in flight during live rebalance
-			time.sleep(50 * time.microsecond)
+			// Deterministically overlap the first in-flight delivery with a live rebalance,
+			// then simulate brief work while holding keys in flight during subsequent rebalances.
+			if held_overlap {
+				hold_start := time.sys_mono_now()
+				for {
+					a.shared_st.mtx.lock()
+					ov_done := a.shared_st.overlap_rebal_done || a.shared_st.aborted
+					a.shared_st.mtx.unlock()
+					if ov_done {
+						break
+					}
+					now_h := time.sys_mono_now()
+					if now_h >= hold_start && (now_h - hold_start) >= u64(5_000_000_000) {
+						a.shared_st.mtx.lock()
+						a.shared_st.active_owner[ki] = -1
+						a.shared_st.in_flight_active--
+						a.shared_st.aborted = true
+						a.shared_st.mtx.unlock()
+						msg.destroy()
+						return
+					}
+					time.sleep(100 * time.microsecond)
+				}
+			} else {
+				time.sleep(50 * time.microsecond)
+			}
 
 			a.shared_st.mtx.lock()
 			a.shared_st.active_owner[ki] = -1
+			a.shared_st.in_flight_active--
 			a.shared_st.last_acked_seq[ki] = seq
 			a.shared_st.total_acked++
 			a.shared_st.mtx.unlock()
@@ -1682,16 +1718,71 @@ fn routed_rebal_worker(args &RoutedRebalArgs) {
 		}
 	}
 	mut round := 0
-	start_rebal := time.sys_mono_now()
+	a.shared_st.mtx.lock()
+	a.shared_st.rebal_ready = true
+	a.shared_st.mtx.unlock()
+
+	// Phase 1: deterministically wait until at least one delivery is held in flight so the
+	// first rebalance is guaranteed to overlap active broker deliveries under any scheduling.
+	wait_start := time.sys_mono_now()
 	for {
 		a.shared_st.mtx.lock()
-		done := a.shared_st.aborted || a.shared_st.total_acked >= a.shared_st.target_total
+		aborted := a.shared_st.aborted
+		inflight := a.shared_st.in_flight_active
 		a.shared_st.mtx.unlock()
-		if done {
+		if aborted {
+			a.ok = true
+			return
+		}
+		if inflight > 0 {
+			break
+		}
+		now_w := time.sys_mono_now()
+		if now_w >= wait_start && (now_w - wait_start) >= u64(5_000_000_000) {
+			a.shared_st.mtx.lock()
+			a.shared_st.aborted = true
+			a.shared_st.mtx.unlock()
+			return
+		}
+		time.sleep(100 * time.microsecond)
+	}
+	round++
+	if _ := a.broker.rebalance_routing(t1) {
+		a.rebal_ok++
+		a.live_rebal_ok++
+		a.shared_st.mtx.lock()
+		a.shared_st.overlap_rebal_done = true
+		a.shared_st.mtx.unlock()
+	} else {
+		errors.destroy_error(err)
+		a.shared_st.mtx.lock()
+		a.shared_st.aborted = true
+		a.shared_st.mtx.unlock()
+		return
+	}
+
+	// Phase 2: continue concurrent rebalances until all deliveries complete, with an
+	// independent delivery-progress watchdog tracking acked progress only.
+	mut last_delivery_progress := time.sys_mono_now()
+	mut last_acked := 0
+	for {
+		a.shared_st.mtx.lock()
+		aborted := a.shared_st.aborted
+		acked := a.shared_st.total_acked
+		target := a.shared_st.target_total
+		a.shared_st.mtx.unlock()
+		if aborted || acked >= target {
 			break
 		}
 		now_r := time.sys_mono_now()
-		if now_r >= start_rebal && (now_r - start_rebal) >= u64(5_000_000_000) {
+		if acked != last_acked {
+			last_acked = acked
+			last_delivery_progress = now_r
+		} else if now_r >= last_delivery_progress
+			&& (now_r - last_delivery_progress) >= u64(5_000_000_000) {
+			a.shared_st.mtx.lock()
+			a.shared_st.aborted = true
+			a.shared_st.mtx.unlock()
 			return
 		}
 		round++
@@ -1704,10 +1795,18 @@ fn routed_rebal_worker(args &RoutedRebalArgs) {
 		}
 		if _ := a.broker.rebalance_routing(next_t) {
 			a.rebal_ok++
+			a.shared_st.mtx.lock()
+			if a.shared_st.in_flight_active > 0 {
+				a.live_rebal_ok++
+			}
+			a.shared_st.mtx.unlock()
 		} else {
 			code := errors.code_of(err)
 			errors.destroy_error(err)
 			if code != err_rebalance_in_progress {
+				a.shared_st.mtx.lock()
+				a.shared_st.aborted = true
+				a.shared_st.mtx.unlock()
 				return
 			}
 		}
@@ -1715,6 +1814,24 @@ fn routed_rebal_worker(args &RoutedRebalArgs) {
 		time.sleep(200 * time.microsecond)
 	}
 	a.ok = true
+}
+
+fn wait_routed_rebal_ready(mut shared_st RoutedTsanShared) bool {
+	start := time.sys_mono_now()
+	for {
+		shared_st.mtx.lock()
+		ready := shared_st.rebal_ready
+		shared_st.mtx.unlock()
+		if ready {
+			return true
+		}
+		now := time.sys_mono_now()
+		if now >= start && (now - start) >= u64(5_000_000_000) {
+			return false
+		}
+		time.sleep(100 * time.microsecond)
+	}
+	return false
 }
 
 fn test_messaging_concurrent_routed_rebalance_fifo_tsan() ! {
@@ -1873,19 +1990,28 @@ fn test_messaging_concurrent_routed_rebalance_fifo_tsan() ! {
 		}
 	}
 
-	tp := spawn routed_pub_worker(pa)
-	ts0 := spawn routed_sub_worker(sa0)
-	ts1 := spawn routed_sub_worker(sa1)
-	ts2 := spawn routed_sub_worker(sa2)
 	tr := spawn routed_rebal_worker(ra)
-	tp.wait()
-	ts0.wait()
-	ts1.wait()
-	ts2.wait()
-	tr.wait()
+	rebal_ready_ok := wait_routed_rebal_ready(mut shared_st)
+	if rebal_ready_ok {
+		tp := spawn routed_pub_worker(pa)
+		ts0 := spawn routed_sub_worker(sa0)
+		ts1 := spawn routed_sub_worker(sa1)
+		ts2 := spawn routed_sub_worker(sa2)
+		tp.wait()
+		ts0.wait()
+		ts1.wait()
+		ts2.wait()
+		tr.wait()
+	} else {
+		shared_st.mtx.lock()
+		shared_st.aborted = true
+		shared_st.mtx.unlock()
+		tr.wait()
+	}
 
+	assert rebal_ready_ok
 	assert pa.ok && sa0.ok && sa1.ok && sa2.ok && ra.ok
-	assert ra.rebal_ok > 0
+	assert ra.rebal_ok > 0 && ra.live_rebal_ok > 0
 	assert !shared_st.dual_owner_err
 	assert !shared_st.fifo_order_err
 	assert shared_st.total_acked == 72
