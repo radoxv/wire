@@ -36,7 +36,7 @@ builds a monolithic networking framework or reimplements TLS.
 
 ## Public Types & Functions
 
-- `pub const version = '0.2.0'`
+- `pub const version = '0.3.0'`
 - `pub fn has_builtin_tls_stack() bool` (always `false`)
 - Enums (`.unset` first): `TransportKind`, `TlsVerifyMode`, `TlsVersion`, `SessionState`, `ReconnectMode`.
 - `TlsPolicy` (`validate() !`), `FrameLimits` (`validate() !`), `ReconnectPolicy` (`validate() !`), `SessionConfig` (`validate() !`), `TransportProviderRef` (`validate() !`).

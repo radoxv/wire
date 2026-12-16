@@ -48,7 +48,7 @@ and is designed and gated for **0 leaks** under Linux GCC ASan/LSan/UBSan
 | `wire` | `Endpoint`, `Frame`, `Connection` |
 | `wire.http` | `Header`, `Request`, `Response`, `Client`, `Server` |
 | `wire.rpc` | `MethodSpec`, `CallRequest`, `CallReply`, `Client`, `Server`, `Stream`, `StreamMessage` |
-| `wire.messaging` | `Message`, `Broker`, `Publisher`, `Subscription` |
+| `wire.messaging` | `Message`, `Broker`, `Publisher`, `Subscription`, `RendezvousRouter` |
 | `wire.mqtt` | `Message`, `Subscription`, `SharedFilter`, `Client` |
 | `wire.coap` | `CoapOption`, `Packet`, `Request`, `Response`, `ObserveHandle`, `Client` |
 | `wire.ble` | `AdField`, `Service`, `Characteristic`, `Adapter` |
@@ -65,7 +65,9 @@ and is designed and gated for **0 leaks** under Linux GCC ASan/LSan/UBSan
 ### Pure Value Types (0 Heap Allocations)
 
 `wire.FrameLimits`, `wire.TlsPolicy` (borrows `trust_store_id`),
-`http.HttpLimits`, `mqtt.MqttLimits`, `mqtt.PublishSize`, `mqtt.PublishReceipt`,
+`http.HttpLimits`, `messaging.RouterConfig`, `messaging.RouterNode` (borrows
+`id`), `messaging.RouteTarget`, `messaging.RouteLease`,
+`messaging.RebalanceStatus`, `mqtt.MqttLimits`, `mqtt.PublishSize`, `mqtt.PublishReceipt`,
 `mqtt.InboundPacketHeader`, `coap.ObserveState`, `ble.Uuid`, `ble.Peripheral`,
 `threadmesh.NodeInfo`, `lorawan.DeviceRef`, `can.BusStatus`, `can.NodeRef`,
 `dds.Qos`, `timesync.ClockOffset`, `timesync.SyncStatus`, and all enum
@@ -95,9 +97,10 @@ discriminants allocate 0 bytes.
 ## 4. Concurrency Contract
 
 - Mutex-protected containers (`Connection`, `http.Client`, `http.Server`,
-  `rpc.Server`, `messaging.Broker`, `lorawan.DutyCycleTracker`, `dds.Participant`,
-  `discovery.Resolver`, `timesync.Synchronizer`) synchronize concurrent calls
-  while alive; callers must ensure no concurrent calls overlap `destroy()`.
+  `rpc.Server`, `messaging.Broker`, `messaging.RendezvousRouter`,
+  `lorawan.DutyCycleTracker`, `dds.Participant`, `discovery.Resolver`,
+  `timesync.Synchronizer`) synchronize concurrent calls while alive; callers
+  must ensure no concurrent calls overlap `destroy()`.
 - `rpc.Stream` delegates thread-safe bounded backpressure directly to
   `flow.Channel`.
 - Pure codecs and immutable maps (`RegisterMap`, `Endpoint`, `Qos`) are safe

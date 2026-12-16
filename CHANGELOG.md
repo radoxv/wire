@@ -4,6 +4,52 @@ All notable changes to `radoxv/wire` are documented in this file.
 
 ## [Unreleased]
 
+## 0.3.0
+
+- **`wire.messaging` (`messaging/rendezvous.v`, `messaging/messaging.v`):**
+  - Add deterministic versioned Weighted Rendezvous Hashing (HRW)
+    (`RendezvousRouter`, `HashVersion`, `RebalancePhase`, `RouterConfig`,
+    `RouterNode`, `RouteTarget`, `RouteLease`, `RebalanceStatus`,
+    `new_rendezvous_router`) with explicit strictly-positive `u32` weights,
+    overflow-checked `u64` total weight, single-pass Aumasson-Bernstein
+    SipHash-2-4-128 key/node hashing + 128-bit `wymix`, pure-integer Q6.56
+    `-ln(U)` scoring (zero `libm` / zero floating-point variance across Linux
+    and Windows MinGW), exact monotone `(1 - U) <= -ln(U)` lower-bound
+    early-rejection filter, and 128-bit cross-multiplied comparison with
+    lexicographical `node_id` tie-breaking.
+  - Add zero-allocation routing (`RendezvousRouter.route`,
+    `RendezvousRouter.route_into`, `RendezvousRouter.node_id_into`,
+    `RendezvousRouter.node_weight`) and epoch-versioned topology transitions
+    (`begin_rebalance`, `add_node`, `remove_node`, `set_weight`) that never mix
+    config `epoch` into hashed score material, preserving exact `O(1/N)`
+    minimal key disruption (`moved_fraction ≈ w_changed / sum(w)`).
+  - Add explicit epoch/drain per-key FIFO ownership transition protocol
+    (`RendezvousRouter.acquire_key`, ABA-safe `RouteLease.lease_id`-bound
+    `RendezvousRouter.release_key`, `RendezvousRouter.revoke_consumer_leases`,
+    epoch-checked `RendezvousRouter.node_id_into`, `RendezvousRouter.status`,
+    `RendezvousRouter.inflight_count`) and opt-in broker integration
+    (`Broker.enable_rendezvous_routing`, `Broker.rebalance_routing`,
+    `Broker.routing_status`, `Broker.route_key_into`) preventing concurrent
+    dual-owner key delivery (including under `.none_ordered`), preserving
+    `.total_fifo` head-of-topic ordering, and guaranteeing strict
+    `.per_key_fifo` delivery across rebalance `ack`, `nack`, monotonic
+    `redeliver_expired`, and `close` drain paths.
+  - Add disjoint stable error codes `err_buffer_too_small (130313)`,
+    `err_router_empty (130314)`, `err_duplicate_node (130315)`,
+    `err_node_not_found (130316)`, `err_rebalance_in_progress (130317)`,
+    `err_key_draining (130318)`, and `err_route_mismatch (130319)`.
+- **Verification & Assurance:**
+  - Add SipHash-2-4-128 golden vectors, cross-platform KAT vectors, Q6.56
+    `-ln(U)` differential oracle and lower-bound filter exactness proofs,
+    1:2:4:8 chi-squared proportional load balance & minimal-disruption laws vs modulo-hash baseline, and a 300-step
+    stateful `.per_key_fifo` rebalance model oracle in
+    `messaging/messaging_laws_test.v`.
+  - Add unit, error-atomicity, drain-path, and concurrent multi-thread TSan/LSan
+    rebalance stress tests in `messaging/messaging_test.v`.
+  - Extend `.drift/contracts/wire-messaging.toml` (+8 additive cases; 16
+    contracts / 160 cases total) and update `examples/basic/main.v` and
+    `Makefile` `ext-probe`.
+
 ## 0.2.0
 
 - **`wire.mqtt` (`mqtt/publish_size.v`, `mqtt/mqtt.v`):**

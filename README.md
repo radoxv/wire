@@ -125,7 +125,7 @@ syntax.
 | [Wire](docs/modules/wire.md) | `import wire` | Endpoint parsing, CRC32C wire framing, session lifecycle, TLS policy |
 | [HTTP](docs/modules/http.md) | `import wire.http` | HTTP client/server/middleware/streaming adapters with downgrade and smuggling guards |
 | [RPC](docs/modules/rpc.md) | `import wire.rpc` | Schema-first RPC framing, deadlines, and status codes |
-| [Messaging](docs/modules/messaging.md) | `import wire.messaging` | Pub/sub and durable-queue delivery adapters |
+| [Messaging](docs/modules/messaging.md) | `import wire.messaging` | Pub/sub, weighted rendezvous routing, and epoch-fenced FIFO delivery adapters |
 | [MQTT](docs/modules/mqtt.md) | `import wire.mqtt` | MQTT 5 topic matching, packet framing, QoS, and `$SYS` isolation |
 | [CoAP](docs/modules/coap.md) | `import wire.coap` | RFC 7252 / RFC 7641 CoAP message and observe adapters |
 
@@ -165,7 +165,7 @@ syntax.
 
 Pins live in [`.v-version`](.v-version), [`tools/v-commit`](tools/v-commit),
 [`vlint.toml`](vlint.toml), [`tools/drift/cli-version`](tools/drift/cli-version),
-and [`.github/workflows/ci.yml`](.github/workflows/ci.yml) (16 contracts / 152
+and [`.github/workflows/ci.yml`](.github/workflows/ci.yml) (16 contracts / 160
 cases, all owner-approved).
 
 ```sh
