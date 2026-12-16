@@ -1477,3 +1477,542 @@ fn test_http_server_and_client_concurrent_tsan() ! {
 	assert srv_calls == 72
 	assert cli_calls == 72
 }
+
+struct TlsInspectTransport {
+mut:
+	saw_trust_match bool
+	saw_te          bool
+	saw_ce          bool
+	saw_trailer     bool
+	saw_method      Method
+	saw_body_len    int
+	hop             int
+	mode            int // 0=303 rewrite, 1=GET 200 empty body with CL=5, 2=GET 200 2B body with CL=5, 3=HEAD 200 empty body with CL=max_u64, 4=GET 304 empty body with CL=5, 5=GET 200 streaming CL > max_body_bytes
+}
+
+fn tls_inspect_round_trip(self voidptr, mut ctx bctx.Context, req &Request, tls &wire.TlsPolicy, limits HttpLimits) !Response {
+	_ = ctx
+	mut st := unsafe { &TlsInspectTransport(self) }
+	st.hop++
+	st.saw_trust_match = tls.trust_store_id == 'root-ca-http-owned'
+	if st.mode == 1 {
+		mut hdrs := []Header{cap: 1}
+		unsafe { hdrs.flags.set(.noslices) }
+		hdrs << Header{
+			name:  'Content-Length'
+			value: '5'
+		}
+		defer {
+			unsafe { hdrs.free() }
+		}
+		return new_response(200, hdrs, []u8{}, limits)
+	}
+	if st.mode == 2 {
+		// In-module forged Response bypassing new_response to exercise validate_and_cap_response directly.
+		mut hdrs := []Header{cap: 1}
+		unsafe { hdrs.flags.set(.noslices) }
+		hdrs << Header{
+			name:  'Content-Length'.clone()
+			value: '5'.clone()
+			owned: true
+		}
+		return Response{
+			status_code:    200
+			headers:        hdrs
+			body:           'ab'.bytes()
+			max_body_bytes: limits.max_body_bytes
+			initialized:    true
+		}
+	}
+	if st.mode == 3 {
+		mut hdrs := []Header{cap: 1}
+		unsafe { hdrs.flags.set(.noslices) }
+		hdrs << Header{
+			name:  'Content-Length'
+			value: '18446744073709551615'
+		}
+		defer {
+			unsafe { hdrs.free() }
+		}
+		return new_response(200, hdrs, []u8{}, limits)
+	}
+	if st.mode == 4 {
+		mut hdrs := []Header{cap: 1}
+		unsafe { hdrs.flags.set(.noslices) }
+		hdrs << Header{
+			name:  'Content-Length'
+			value: '5'
+		}
+		defer {
+			unsafe { hdrs.free() }
+		}
+		return new_response(304, hdrs, []u8{}, limits)
+	}
+	if st.mode == 5 {
+		mut hdrs := []Header{cap: 1}
+		unsafe { hdrs.flags.set(.noslices) }
+		hdrs << Header{
+			name:  'Content-Length'
+			value: '500'
+		}
+		defer {
+			unsafe { hdrs.free() }
+		}
+		return new_streaming_response(200, hdrs, BodyReaderRef{
+			read_fn: noop_body_read
+		}, limits)
+	}
+	if st.mode == 6 {
+		mut hdrs := []Header{cap: 1}
+		unsafe { hdrs.flags.set(.noslices) }
+		hdrs << Header{
+			name:  'Content-Length'
+			value: '500'
+		}
+		defer {
+			unsafe { hdrs.free() }
+		}
+		return new_streaming_response(304, hdrs, BodyReaderRef{
+			read_fn: noop_body_read
+		}, limits)
+	}
+	if st.hop == 1 && req.method == .post {
+		mut hdrs := []Header{cap: 1}
+		unsafe { hdrs.flags.set(.noslices) }
+		hdrs << Header{
+			name:  'Location'
+			value: 'https://api.acme.test/after-303'
+		}
+		defer {
+			unsafe { hdrs.free() }
+		}
+		return new_response(303, hdrs, []u8{}, limits)
+	}
+	st.saw_method = req.method
+	st.saw_body_len = req.body_bytes().len
+	st.saw_te = req.header_value('Transfer-Encoding') != none
+	st.saw_ce = req.header_value('Content-Encoding') != none
+	st.saw_trailer = req.header_value('Trailer') != none
+	return new_response(200, []Header{}, []u8{}, limits)
+}
+
+fn noop_body_read(self voidptr, mut ctx bctx.Context, mut dst []u8) !(int, bool) {
+	_ = self
+	_ = ctx
+	_ = dst
+	return 0, true
+}
+
+struct ClStreamMock {
+mut:
+	chunks [][]u8
+	pos    int
+}
+
+fn cl_stream_read(self voidptr, mut ctx bctx.Context, mut dst []u8) !(int, bool) {
+	ctx.check()!
+	mut st := unsafe { &ClStreamMock(self) }
+	if st.pos >= st.chunks.len {
+		return 0, true
+	}
+	chunk := st.chunks[st.pos]
+	st.pos++
+	n := if chunk.len < dst.len { chunk.len } else { dst.len }
+	if n > 0 {
+		unsafe { vmemcpy(dst.data, chunk.data, n) }
+	}
+	return n, st.pos >= st.chunks.len
+}
+
+fn cl_mismatch_server_handler(mut ctx bctx.Context, req &Request, user_data voidptr) !Response {
+	_ = ctx
+	_ = req
+	_ = user_data
+	mut hdrs := []Header{cap: 1}
+	unsafe { hdrs.flags.set(.noslices) }
+	hdrs << Header{
+		name:  'Content-Length'
+		value: '5'
+	}
+	defer {
+		unsafe { hdrs.free() }
+	}
+	return new_response(200, hdrs, []u8{}, make_http_limits())
+}
+
+fn test_http_client_clones_tls_trust_store_and_response_cl_and_303_te_hardening() ! {
+	mut mc, clk := make_http_clock()!
+	defer {
+		mc.destroy()
+	}
+	limits := make_http_limits()
+
+	// 1. Dynamic trust_store_id and transport.name freed immediately after new_client must not UAF
+	//    and retain independent owned storage; 303 rewrite strips body & representation headers.
+	mut dyn_trust := 'root-ca-http-owned'.clone()
+	mut dyn_name := 'dyn-http-transport'.clone()
+	mut tr_st := TlsInspectTransport{}
+	mut client := new_client(ClientConfig{
+		limits:          limits
+		tls:             wire.TlsPolicy{
+			mode:            .verify_strict
+			min_version:     .tls_1_3
+			verify_hostname: true
+			trust_store_id:  dyn_trust
+		}
+		redirect_policy: .follow_same_origin
+		retry_mode:      .disabled
+		plaintext:       .forbid_plaintext
+		max_middlewares: 0
+		clock:           clk
+	}, HttpTransportRef{
+		self:          &tr_st
+		round_trip_fn: tls_inspect_round_trip
+		supports_tls:  true
+		name:          dyn_name
+	})!
+	unsafe {
+		dyn_trust.free()
+		dyn_name.free()
+	}
+	defer {
+		client.destroy()
+	}
+	assert client.cfg.tls.trust_store_id == 'root-ca-http-owned'
+	assert client.transport.name == 'dyn-http-transport'
+
+	mut root := bctx.background()
+	mut post_req := new_request(.post, 'https://api.acme.test/start', limits)!
+	defer {
+		post_req.destroy()
+	}
+	mut body := 'payload'.bytes()
+	defer {
+		unsafe { body.free() }
+	}
+	post_req.set_body(body)!
+	post_req.with_header('Transfer-Encoding', 'chunked')!
+	post_req.with_header('Content-Encoding', 'gzip')!
+	post_req.with_header('Trailer', 'X-Checksum')!
+
+	mut resp := client.send(mut root, &post_req)!
+	resp.destroy()
+	assert tr_st.hop == 2
+	assert tr_st.saw_trust_match
+	assert tr_st.saw_method == .get
+	assert tr_st.saw_body_len == 0
+	assert !tr_st.saw_te && !tr_st.saw_ce && !tr_st.saw_trailer
+
+	// 2. Malformed / comma-smuggled / overflowing Content-Length rejected in new_response & new_streaming_response.
+	//    Exact u64 max (18446744073709551615) is valid on HEAD; max+1 (18446744073709551616) rejected.
+	bad_cls := ['', 'abc', '5, 10', '+5', ' 5', '18446744073709551616']
+	defer {
+		unsafe { (&array(&bad_cls)).free() }
+	}
+	for bad_cl in bad_cls {
+		mut hdrs := []Header{cap: 1}
+		unsafe { hdrs.flags.set(.noslices) }
+		hdrs << Header{
+			name:  'Content-Length'
+			value: bad_cl
+		}
+		if mut r_bad := new_response(200, hdrs, []u8{}, limits) {
+			r_bad.destroy()
+			unsafe { hdrs.free() }
+			assert false
+		} else {
+			assert errors.code_of(err) == err_invalid_header
+			errors.destroy_error(err)
+		}
+		if mut rs_bad := new_streaming_response(200, hdrs, BodyReaderRef{
+			read_fn: noop_body_read
+		}, limits)
+		{
+			rs_bad.destroy()
+			unsafe { hdrs.free() }
+			assert false
+		} else {
+			assert errors.code_of(err) == err_invalid_header
+			errors.destroy_error(err)
+		}
+		unsafe { hdrs.free() }
+	}
+
+	// 3. Exact CL match accepted; non-empty body mismatch rejected in new_response;
+	//    method/status-aware Client.send & Server.dispatch enforce CL on GET 200 (even with empty body)
+	//    while preserving HEAD 200 and GET 304 bodyless semantics.
+	mut cl5 := []Header{cap: 1}
+	unsafe { cl5.flags.set(.noslices) }
+	cl5 << Header{
+		name:  'Content-Length'
+		value: '5'
+	}
+	defer {
+		unsafe { cl5.free() }
+	}
+	mut exact_body := 'hello'.bytes()
+	defer {
+		unsafe { exact_body.free() }
+	}
+	mut ok_exact := new_response(200, cl5, exact_body, limits)!
+	ok_exact.destroy()
+	mut mismatch_body := 'ab'.bytes()
+	defer {
+		unsafe { mismatch_body.free() }
+	}
+	if mut r_mis := new_response(200, cl5, mismatch_body, limits) {
+		r_mis.destroy()
+		assert false
+	} else {
+		assert errors.code_of(err) == err_invalid_header
+		errors.destroy_error(err)
+	}
+
+	mut get_req := new_request(.get, 'https://api.acme.test/item', limits)!
+	defer {
+		get_req.destroy()
+	}
+	// GET 200 with Content-Length: 5 and empty body rejected on Client.send.
+	tr_st.mode = 1
+	if mut r_trunc := client.send(mut root, &get_req) {
+		r_trunc.destroy()
+		assert false
+	} else {
+		assert errors.code_of(err) == err_invalid_header
+		errors.destroy_error(err)
+	}
+	// Forged Response bypassing new_response with 2B body and Content-Length: 5 rejected by validate_and_cap_response.
+	tr_st.mode = 2
+	if mut r_forged := client.send(mut root, &get_req) {
+		r_forged.destroy()
+		assert false
+	} else {
+		assert errors.code_of(err) == err_invalid_header
+		errors.destroy_error(err)
+	}
+	// HEAD 200 with Content-Length: max_u64 and empty body succeeds (preserves HEAD metadata + exact u64 max boundary).
+	mut head_req := new_request(.head, 'https://api.acme.test/item', limits)!
+	defer {
+		head_req.destroy()
+	}
+	tr_st.mode = 3
+	mut r_head := client.send(mut root, &head_req)!
+	r_head.destroy()
+	// GET 304 Not Modified with Content-Length: 5 and empty body succeeds.
+	tr_st.mode = 4
+	mut r_304 := client.send(mut root, &get_req)!
+	r_304.destroy()
+	// GET 200 streaming response declaring Content-Length > max_body_bytes rejected at admission.
+	tr_st.mode = 5
+	if mut r_big_stream := client.send(mut root, &get_req) {
+		r_big_stream.destroy()
+		assert false
+	} else {
+		assert errors.code_of(err) == err_limit_exceeded
+		errors.destroy_error(err)
+	}
+	// Streaming HEAD 200 and GET 304 carrying Content-Length metadata (even > max_body_bytes)
+	// preserve the header and succeed on immediate EOF with 0 transferred bytes and dst untouched.
+	mut dst_bodyless := []u8{len: 8, init: u8(0x5a)}
+	defer {
+		unsafe { dst_bodyless.free() }
+	}
+	tr_st.mode = 5
+	mut r_head_stream := client.send(mut root, &head_req)!
+	defer {
+		r_head_stream.destroy()
+	}
+	assert (r_head_stream.header_value('Content-Length') or { '' }) == '500'
+	n_hs, eof_hs := r_head_stream.read_body_into(mut root, mut dst_bodyless)!
+	assert n_hs == 0 && eof_hs && r_head_stream.body_bytes_read() == 0
+	for b in dst_bodyless {
+		assert b == u8(0x5a)
+	}
+	tr_st.mode = 6
+	mut r_304_stream := client.send(mut root, &get_req)!
+	defer {
+		r_304_stream.destroy()
+	}
+	assert (r_304_stream.header_value('Content-Length') or { '' }) == '500'
+	n_304s, eof_304s := r_304_stream.read_body_into(mut root, mut dst_bodyless)!
+	assert n_304s == 0 && eof_304s && r_304_stream.body_bytes_read() == 0
+	for b in dst_bodyless {
+		assert b == u8(0x5a)
+	}
+	// A bodyless streaming 304 response emitting non-zero body bytes must fail closed leaving dst untouched.
+	mut cl_500 := []Header{cap: 1}
+	unsafe { cl_500.flags.set(.noslices) }
+	cl_500 << Header{
+		name:  'Content-Length'
+		value: '500'
+	}
+	defer {
+		unsafe { cl_500.free() }
+	}
+	mut bad_304_chunk := 'x'.bytes()
+	mut bad_304_chunks := [bad_304_chunk]
+	defer {
+		unsafe {
+			bad_304_chunk.free()
+			(&array(&bad_304_chunks)).free()
+		}
+	}
+	mut sm_bad_304 := ClStreamMock{
+		chunks: bad_304_chunks
+	}
+	mut sr_bad_304 := new_streaming_response(304, cl_500, BodyReaderRef{
+		self:    &sm_bad_304
+		read_fn: cl_stream_read
+	}, limits)!
+	defer {
+		sr_bad_304.destroy()
+	}
+	if _, _ := sr_bad_304.read_body_into(mut root, mut dst_bodyless) {
+		assert false
+	} else {
+		assert errors.code_of(err) == err_invalid_header
+		errors.destroy_error(err)
+	}
+	assert sr_bad_304.body_bytes_read() == 0
+	for b in dst_bodyless {
+		assert b == u8(0x5a)
+	}
+
+	// 4. Streaming read_body_into enforces exact Content-Length atomically (exact ok; truncated & excess leave dst untouched).
+	mut c_exact := '12345'.bytes()
+	mut chunks_ok := [c_exact]
+	defer {
+		unsafe {
+			c_exact.free()
+			(&array(&chunks_ok)).free()
+		}
+	}
+	mut sm_ok := ClStreamMock{
+		chunks: chunks_ok
+	}
+	mut sr_ok := new_streaming_response(200, cl5, BodyReaderRef{
+		self:    &sm_ok
+		read_fn: cl_stream_read
+	}, limits)!
+	defer {
+		sr_ok.destroy()
+	}
+	mut dst_ok := []u8{len: 8, init: u8(0x5a)}
+	defer {
+		unsafe { dst_ok.free() }
+	}
+	n_ok, eof_ok := sr_ok.read_body_into(mut root, mut dst_ok)!
+	assert n_ok == 5 && eof_ok && sr_ok.body_bytes_read() == 5
+
+	mut c_short := '123'.bytes()
+	mut chunks_short := [c_short]
+	defer {
+		unsafe {
+			c_short.free()
+			(&array(&chunks_short)).free()
+		}
+	}
+	mut sm_short := ClStreamMock{
+		chunks: chunks_short
+	}
+	mut sr_short := new_streaming_response(200, cl5, BodyReaderRef{
+		self:    &sm_short
+		read_fn: cl_stream_read
+	}, limits)!
+	defer {
+		sr_short.destroy()
+	}
+	mut dst_short := []u8{len: 8, init: u8(0x5a)}
+	defer {
+		unsafe { dst_short.free() }
+	}
+	if _, _ := sr_short.read_body_into(mut root, mut dst_short) {
+		assert false
+	} else {
+		assert errors.code_of(err) == err_invalid_header
+		errors.destroy_error(err)
+	}
+	assert sr_short.body_bytes_read() == 0
+	for b in dst_short {
+		assert b == u8(0x5a)
+	}
+
+	mut c_over := '123456'.bytes()
+	mut chunks_over := [c_over]
+	defer {
+		unsafe {
+			c_over.free()
+			(&array(&chunks_over)).free()
+		}
+	}
+	mut sm_over := ClStreamMock{
+		chunks: chunks_over
+	}
+	mut sr_over := new_streaming_response(200, cl5, BodyReaderRef{
+		self:    &sm_over
+		read_fn: cl_stream_read
+	}, limits)!
+	defer {
+		sr_over.destroy()
+	}
+	mut dst_over := []u8{len: 8, init: u8(0x5a)}
+	defer {
+		unsafe { dst_over.free() }
+	}
+	if _, _ := sr_over.read_body_into(mut root, mut dst_over) {
+		assert false
+	} else {
+		assert errors.code_of(err) == err_invalid_header
+		errors.destroy_error(err)
+	}
+	assert sr_over.body_bytes_read() == 0
+	for b in dst_over {
+		assert b == u8(0x5a)
+	}
+
+	// 5. Server.dispatch enforces method-aware Content-Length (GET 200 empty body + CL=5 rejected, HEAD 200 accepted)
+	//    and nil Request pointer fails closed on Client.send and Server.dispatch.
+	if mut r_nil := client.send(mut root, unsafe { nil }) {
+		r_nil.destroy()
+		assert false
+	} else {
+		assert errors.code_of(err) == err_uninitialized
+		errors.destroy_error(err)
+	}
+	mut srv := new_server(ServerConfig{
+		max_concurrent_requests: 2
+		max_routes:              4
+		limits:                  limits
+		shutdown_grace_ns:       1_000_000
+		clock:                   clk
+	})!
+	defer {
+		srv.destroy()
+	}
+	srv.handle(.get, '/cl-check', cl_mismatch_server_handler, unsafe { nil })!
+	srv.handle(.head, '/cl-check', cl_mismatch_server_handler, unsafe { nil })!
+	mut srv_get := new_request(.get, '/cl-check', limits)!
+	defer {
+		srv_get.destroy()
+	}
+	if mut bad_sg := srv.dispatch(mut root, &srv_get) {
+		bad_sg.destroy()
+		assert false
+	} else {
+		assert errors.code_of(err) == err_invalid_header
+		errors.destroy_error(err)
+	}
+	mut srv_head := new_request(.head, '/cl-check', limits)!
+	defer {
+		srv_head.destroy()
+	}
+	mut ok_sh := srv.dispatch(mut root, &srv_head)!
+	ok_sh.destroy()
+	if mut s_nil := srv.dispatch(mut root, unsafe { nil }) {
+		s_nil.destroy()
+		assert false
+	} else {
+		assert errors.code_of(err) == err_uninitialized
+		errors.destroy_error(err)
+	}
+}

@@ -539,3 +539,47 @@ fn test_modbus_client_read_and_lifecycle() {
 	client.destroy()
 	client.destroy()
 }
+
+fn test_modbus_nil_register_map_fails_closed() ! {
+	mut regs := [u16(1)]
+	defer {
+		unsafe { regs.free() }
+	}
+	if mut v := decode_register_value(unsafe { nil }, 'temp', regs, .valid) {
+		v.destroy()
+		assert false
+	} else {
+		assert errors.code_of(err) == err_uninitialized
+		errors.destroy_error(err)
+	}
+	mut mc := clock.new_manual_clock(clock.from_v_time(time.unix(1700000000), .manual)!, 0)!
+	defer {
+		mc.destroy()
+	}
+	clk_ref := observe.manual_clock_ref(mc)!
+	mut state := MockModbusProvider{
+		regs:      [u16(1), 0, 0, 0]!
+		ret_count: -1
+	}
+	mut client := new_client(ClientConfig{
+		transport_mode: .tcp_mbap
+		unit_id:        1
+		read_fc:        .read_holding_registers
+		clock:          clk_ref
+	}, ModbusProviderRef{
+		self:         &state
+		read_regs_fn: mock_read_regs
+		name:         'mock-modbus-nil'
+	})!
+	defer {
+		client.destroy()
+	}
+	mut ctx := bctx.background()
+	if mut v := client.read_register(mut ctx, unsafe { nil }, 'temp') {
+		v.destroy()
+		assert false
+	} else {
+		assert errors.code_of(err) == err_uninitialized
+		errors.destroy_error(err)
+	}
+}

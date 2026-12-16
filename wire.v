@@ -396,7 +396,11 @@ pub fn parse_endpoint(uri string, allowed_schemes []string, max_uri_bytes int) !
 	} else {
 		mut colon_idx := -1
 		for i := rest_start; i < auth_end; i++ {
-			if uri[i] == `:` {
+			b := uri[i]
+			if b == `[` || b == `]` || b == `\\` {
+				return errors.new_literal(err_invalid_uri, .invalid_input, 'invalid delimiter in uri host')
+			}
+			if b == `:` {
 				if colon_idx >= 0 {
 					return errors.new_literal(err_invalid_uri, .invalid_input, 'multiple colons in uri authority')
 				}
@@ -476,9 +480,13 @@ pub fn (e &Endpoint) is_secure_scheme() bool {
 	return is_secure_scheme_name(e.scheme)
 }
 
-// is_secure_scheme_name reports whether raw_scheme names an encrypted transport scheme.
+// is_secure_scheme_name reports whether raw_scheme names an encrypted transport scheme
+// using ASCII case-insensitive comparison.
 pub fn is_secure_scheme_name(raw_scheme string) bool {
-	return raw_scheme in ['https', 'mqtts', 'coaps', 'tls', 'dtls', 'wss', 'grpcs', 'opc.tls']
+	return ascii_eq_ci(raw_scheme, 'https') || ascii_eq_ci(raw_scheme, 'mqtts')
+		|| ascii_eq_ci(raw_scheme, 'coaps') || ascii_eq_ci(raw_scheme, 'tls')
+		|| ascii_eq_ci(raw_scheme, 'dtls') || ascii_eq_ci(raw_scheme, 'wss')
+		|| ascii_eq_ci(raw_scheme, 'grpcs') || ascii_eq_ci(raw_scheme, 'opc.tls')
 }
 
 // clone_owned allocates an independent owned copy of e. Caller must call destroy() under -gc none.
@@ -541,6 +549,9 @@ pub fn (e &Endpoint) format_into(mut dst []u8) !int {
 // authorize_egress checks live egress authority via security.capabilities.NetworkEgressCapability.
 pub fn (e &Endpoint) authorize_egress(mut reg capabilities.CapabilityRegistry, cap &capabilities.NetworkEgressCapability) ! {
 	e.validate()!
+	if cap == unsafe { nil } {
+		return errors.new_literal(err_egress_denied, .conflict, 'network egress capability must not be nil')
+	}
 	cap.authorize_destination(mut reg, e.scheme, e.host, e.port) or {
 		errors.destroy_error(err)
 		return errors.new_literal(err_egress_denied, .conflict, 'network egress denied for endpoint')

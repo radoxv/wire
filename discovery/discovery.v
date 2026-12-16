@@ -65,9 +65,29 @@ fn has_control_or_ws(s string) bool {
 }
 
 fn is_invalid_host(s string) bool {
+	if s == '' {
+		return true
+	}
+	if s[0] == `[` {
+		if s.len < 4 || s[s.len - 1] != `]` {
+			return true
+		}
+		mut has_colon := false
+		for i := 1; i < s.len - 1; i++ {
+			b := s[i]
+			is_hex := (b >= `0` && b <= `9`) || (b >= `a` && b <= `f`) || (b >= `A` && b <= `F`)
+			if b == `:` {
+				has_colon = true
+			} else if !is_hex && b != `.` {
+				return true
+			}
+		}
+		return !has_colon
+	}
 	for i := 0; i < s.len; i++ {
 		b := s[i]
-		if b <= 0x20 || b >= 0x7f || b == `/` || b == `?` || b == `#` || b == `@` {
+		if b <= 0x20 || b >= 0x7f || b == `/` || b == `?` || b == `#` || b == `@` || b == `\\`
+			|| b == `[` || b == `]` {
 			return true
 		}
 	}
@@ -230,6 +250,9 @@ pub fn (s &Service) is_expired(now_mono_ns u64) bool {
 
 // service_to_untrusted_endpoint builds an owned wire.Endpoint for scheme; caller must still authenticate the peer.
 pub fn service_to_untrusted_endpoint(s &Service, scheme string) !wire.Endpoint {
+	if s == unsafe { nil } {
+		return errors.new_literal(err_invalid_record, .corrupt, 'nil discovery service record')
+	}
 	if scheme == '' {
 		return errors.new_literal(err_invalid_config, .invalid_input, 'scheme must not be empty')
 	}

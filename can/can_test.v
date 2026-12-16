@@ -586,3 +586,36 @@ fn test_can_bus_concurrent_send_recv_status_tsan() ! {
 	assert s_cnt == 60
 	assert r_cnt == 60
 }
+
+fn test_can_bus_send_nil_frame_fails_closed() ! {
+	mut mc := clock.new_manual_clock(clock.from_v_time(time.unix(1700000000), .manual)!, 0)!
+	defer {
+		mc.destroy()
+	}
+	clk_ref := observe.manual_clock_ref(mc)!
+	mut prov_state := MockCanProvider{
+		bus_state: .error_active
+	}
+	mut bus := new_bus(BusConfig{
+		bitrate_bps: 500000
+		enable_fd:   false
+		clock:       clk_ref
+	}, CanProviderRef{
+		self:        &prov_state
+		send_fn:     mock_can_send
+		recv_fn:     mock_can_recv
+		status_fn:   mock_can_status
+		supports_fd: false
+		name:        'mock-can-nil'
+	})!
+	defer {
+		bus.destroy()
+	}
+	mut ctx := bctx.background()
+	if _ := bus.send(mut ctx, unsafe { nil }) {
+		assert false
+	} else {
+		assert errors.code_of(err) == err_invalid_config
+		errors.destroy_error(err)
+	}
+}

@@ -48,6 +48,7 @@ and TLS I/O to `HttpTransportRef` (e.g. `net.http` / `veb` adapters).
 
 ## Invariants & Boundaries
 
-- Header validation rejects CR/LF/NUL/CTL bytes, duplicate `Content-Length`, and simultaneous `Content-Length` + `Transfer-Encoding` (RFC 9112 smuggling defense).
-- Redirect handling unconditionally refuses `https -> http` scheme downgrade and strips `Authorization`/`Cookie` headers on cross-origin redirects.
+- Header validation rejects CR/LF/NUL/CTL bytes, duplicate `Content-Length`, malformed or overflowing `Content-Length` values, and simultaneous `Content-Length` + `Transfer-Encoding` (RFC 9112 smuggling defense).
+- Response admission enforces method/status-aware `Content-Length` agreement on buffered responses (preserving bodyless `HEAD`, `1xx`, `204`, and `304` semantics) and error-atomic `Content-Length` enforcement on streaming `read_body_into` reads.
+- Redirect handling unconditionally refuses `https -> http` scheme downgrade, strips `Authorization`/`Cookie`/`Proxy-Authorization`/`Idempotency-Key` headers on cross-origin redirects, and strips body-describing headers (`Content-Length`, `Content-Type`, `Transfer-Encoding`, `Content-Encoding`, `Content-Language`, `Content-Location`, `Trailer`) on `303 See Other` rewrites.
 - `Server.shutdown` stops admitting new requests immediately and waits up to context deadline for `in_flight() == 0`.

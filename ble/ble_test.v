@@ -346,3 +346,49 @@ fn test_adapter_permission_discover_read_write() ! {
 		errors.destroy_error(err)
 	}
 }
+
+fn test_advertisement_zero_padding_vs_trailing_nonzero_rejected() ! {
+	padded_ok := [u8(2), 0x01, 0x06, 0x00, 0x00, 0x00]
+	defer {
+		unsafe { padded_ok.free() }
+	}
+	mut fields := parse_advertisement_payload(padded_ok, max_legacy_adv_bytes)!
+	defer {
+		for i := 0; i < fields.len; i++ {
+			fields[i].destroy()
+		}
+		unsafe { fields.free() }
+	}
+	assert fields.len == 1 && fields[0].ad_type == 0x01
+
+	trailing_garbage := [u8(2), 0x01, 0x06, 0x00, 0xde, 0xad]
+	defer {
+		unsafe { trailing_garbage.free() }
+	}
+	if mut bad := parse_advertisement_payload(trailing_garbage, max_legacy_adv_bytes) {
+		for i := 0; i < bad.len; i++ {
+			bad[i].destroy()
+		}
+		unsafe { bad.free() }
+		assert false
+	} else {
+		assert errors.code_of(err) == err_malformed_advertisement
+		errors.destroy_error(err)
+	}
+
+	// Only final trailing byte non-zero after zero padding must also be rejected.
+	trailing_last_nz := [u8(2), 0x01, 0x06, 0x00, 0x00, 0x01]
+	defer {
+		unsafe { trailing_last_nz.free() }
+	}
+	if mut bad2 := parse_advertisement_payload(trailing_last_nz, max_legacy_adv_bytes) {
+		for i := 0; i < bad2.len; i++ {
+			bad2[i].destroy()
+		}
+		unsafe { bad2.free() }
+		assert false
+	} else {
+		assert errors.code_of(err) == err_malformed_advertisement
+		errors.destroy_error(err)
+	}
+}

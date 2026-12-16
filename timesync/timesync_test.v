@@ -274,3 +274,48 @@ fn test_synchronizer_poll_ingest_step_guard_and_holdover() ! {
 	syncer.destroy()
 	syncer.destroy()
 }
+
+fn test_timesync_nil_sample_fails_closed() ! {
+	nil_sample := &TimeSample(unsafe { nil })
+	if _ := nil_sample.validate() {
+		assert false
+	} else {
+		assert errors.code_of(err) == err_invalid_sample
+		errors.destroy_error(err)
+	}
+	if _ := compute_offset(unsafe { nil }) {
+		assert false
+	} else {
+		assert errors.code_of(err) == err_invalid_sample
+		errors.destroy_error(err)
+	}
+	mut mc := clock.new_manual_clock(clock.from_v_time(time.unix(1700000000), .manual)!,
+		1_000_000)!
+	defer {
+		mc.destroy()
+	}
+	clk := observe.manual_clock_ref(mc)!
+	mut prov_state := MockTsProvider{}
+	mut syncer := new_synchronizer(SyncConfig{
+		protocol:           .ntp_v4
+		domain:             .wall_utc
+		max_uncertainty_ns: u64(10_000_000)
+		max_step_ns:        u64(5_000_000)
+		holdover_enter_ns:  u64(10_000_000_000)
+		max_holdover_ns:    u64(30_000_000_000)
+		clock:              clk
+	}, TimesyncProviderRef{
+		self:    &prov_state
+		poll_fn: mock_ts_poll
+		name:    'mock-ntp-nil'
+	})!
+	defer {
+		syncer.destroy()
+	}
+	if _ := syncer.ingest_sample(unsafe { nil }) {
+		assert false
+	} else {
+		assert errors.code_of(err) == err_invalid_sample
+		errors.destroy_error(err)
+	}
+}

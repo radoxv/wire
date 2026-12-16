@@ -230,6 +230,11 @@ pub fn parse_advertisement_payload(raw []u8, max_len int) ![]AdField {
 	for pos < raw.len {
 		rec_len := int(raw[pos])
 		if rec_len == 0 {
+			for k := pos + 1; k < raw.len; k++ {
+				if raw[k] != 0 {
+					return errors.new_literal(err_malformed_advertisement, .corrupt, 'non-zero trailing bytes after ble advertisement terminator')
+				}
+			}
 			break
 		}
 		pos++

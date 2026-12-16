@@ -427,3 +427,43 @@ fn test_resolver_rejects_foreign_type_and_deduplicates() ! {
 	}
 	assert r_for.cached_len() == 0
 }
+
+fn test_discovery_host_backslash_and_nil_service_hardening() ! {
+	bad_hosts := [
+		'evil.local\\good.local',
+		'foo[bar].local',
+		'foo]bar.local',
+		'[not-ipv6]',
+	]
+	defer {
+		unsafe { (&array(&bad_hosts)).free() }
+	}
+	for bh in bad_hosts {
+		if mut bad := new_service('_http._tcp', 's1', 'local', bh, 80, 30, 0) {
+			bad.destroy()
+			assert false
+		} else {
+			assert errors.code_of(err) == err_invalid_record
+			errors.destroy_error(err)
+		}
+	}
+	// Legitimate bracketed IPv6 literal remains accepted and converts cleanly to wire.Endpoint.
+	mut v6 := new_service('_https._tcp', 'v6node', 'local', '[2001:db8::1]', 8443, 30,
+		0)!
+	defer {
+		v6.destroy()
+	}
+	mut v6_ep := service_to_untrusted_endpoint(&v6, 'https')!
+	defer {
+		v6_ep.destroy()
+	}
+	assert v6_ep.host == '[2001:db8::1]' && v6_ep.port == 8443
+
+	if mut ep := service_to_untrusted_endpoint(unsafe { nil }, 'https') {
+		ep.destroy()
+		assert false
+	} else {
+		assert errors.code_of(err) == err_invalid_record
+		errors.destroy_error(err)
+	}
+}

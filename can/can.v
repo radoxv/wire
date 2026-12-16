@@ -416,6 +416,9 @@ pub fn (mut b Bus) send(mut ctx bctx.Context, frame &Frame) ! {
 		return errors.new_literal(err_uninitialized, .invalid_input, 'uninitialized can bus')
 	}
 	check_can_ctx(&ctx)!
+	if frame == unsafe { nil } {
+		return errors.new_literal(err_invalid_config, .invalid_input, 'nil can frame')
+	}
 	frame.validate()!
 	b.mtx.lock()
 	if !b.initialized {
