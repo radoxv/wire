@@ -2,8 +2,7 @@
 
 All notable changes to `radoxv/wire` are documented in this file.
 
-## [Unreleased]
-
+## 0.3.1
 - **Hardening (`wire`, `wire.http`, `wire.coap`, `wire.ble`, `wire.opcua`, `wire.discovery`, `wire.can`, `wire.modbus`, `wire.timesync`, `wire.messaging`):**
   - `wire.http`: deep-clone `cfg.tls.trust_store_id` (fixing a `-gc none` heap-use-after-free when callers free dynamic TLS config strings before `Client.send`) and `transport.name` in `http.new_client` with matching teardown in `Client.destroy`; enforce `parse_content_length` in `validate_header_set` (closing malformed, comma-smuggled, and `u64`-overflowing `Content-Length` headers on responses), enforce method/status-aware `Content-Length` agreement on buffered responses and error-atomic `Content-Length` bounds on streaming `Response.read_body_into` reads (preserving bodyless `HEAD`/`1xx`/`204`/`304` semantics), strip body-describing headers (`Transfer-Encoding`, `Content-Encoding`, `Content-Language`, `Content-Location`, `Trailer`) on `303 See Other` rewrites, and fail closed on `nil` `Request` pointers in `Client.send` and `Server.dispatch`.
   - `wire`: make `is_secure_scheme_name` ASCII case-insensitive as documented, reject `[`, `]`, and `\` delimiters in non-IPv6 URI hosts in `parse_endpoint`, and fail closed on `nil` capability pointers in `Endpoint.authorize_egress`.
