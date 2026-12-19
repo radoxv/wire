@@ -17,6 +17,7 @@ struct DriftRpcTransport {
 mut:
 	calls       int
 	last_rem_ns u64
+	error_code  int
 }
 
 fn drift_rpc_call(self voidptr, mut ctx bctx.Context, ep &wire.Endpoint, tls &wire.TlsPolicy, spec &rpc.MethodSpec, req &rpc.CallRequest, rem_ns u64) !rpc.CallReply {
@@ -28,6 +29,9 @@ fn drift_rpc_call(self voidptr, mut ctx bctx.Context, ep &wire.Endpoint, tls &wi
 	mut st := unsafe { &DriftRpcTransport(self) }
 	st.calls++
 	st.last_rem_ns = rem_ns
+	if st.error_code != 0 {
+		return errors.new_literal(st.error_code, .conflict, 'mock peer verification failure')
+	}
 	mut p := [u8(1), 2]
 	defer {
 		unsafe { p.free() }
@@ -95,12 +99,16 @@ fn run_rpc_case(mut ctx drift_v.DriftContext, case_id string) ! {
 	}
 
 	match op {
-		'rpc_missing_deadline_rejected' {
+		'rpc_missing_deadline_rejected', 'rpc_call_terminal_tls' {
 			mut ep := wire.parse_endpoint('https://rpc.acme.test:443/v1', schemes, 256)!
 			defer {
 				ep.destroy()
 			}
 			mut tr_st := DriftRpcTransport{}
+			terminal := op == 'rpc_call_terminal_tls'
+			if terminal {
+				tr_st.error_code = int(ctx.when_int(case_id, 'int_input')!)
+			}
 			tr := rpc.RpcTransportRef{
 				self:         &tr_st
 				call_fn:      drift_rpc_call
@@ -113,7 +121,7 @@ fn run_rpc_case(mut ctx drift_v.DriftContext, case_id string) ! {
 				endpoint:        ep
 				tls:             drift_strict_tls()
 				http_limits:     drift_http_limits()
-				deadline_policy: .require_deadline
+				deadline_policy: if terminal { .allow_unbounded } else { .require_deadline }
 				clock:           clk
 			}, tr)!
 			defer {
@@ -146,6 +154,7 @@ fn run_rpc_case(mut ctx drift_v.DriftContext, case_id string) ! {
 				category = errors.code_name(errors.category_of(err))
 				errors.destroy_error(err)
 			}
+			int_out = i64(tr_st.calls)
 		}
 		'rpc_client_call_ok' {
 			mut ep := wire.parse_endpoint('https://rpc.acme.test:443/v1', schemes, 256)!
@@ -557,6 +566,7 @@ fn test_wire_rpc_contract() ! {
 		'stream-backpressure-try-send-and-receive',
 		'stream-rejects-oversized-message-atomic',
 		'canceled-context-skips-rpc-transport',
+		'call-preserves-terminal-tls-error',
 	]
 	outcome := drift_v.run_drift_case(drift_v.RunOptions{
 		contract: 'wire-rpc'

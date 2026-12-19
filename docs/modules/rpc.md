@@ -43,5 +43,9 @@ propagation via `bctx.Context`, auth subject checks, idempotency keys, and
 
 ## Invariants & Boundaries
 
+- `Client.call` preserves terminal provider TLS errors in the `wire` range.
+  `RpcCallFn` adapters layered on HTTP must translate HTTP terminal codes back
+  to the corresponding `wire` codes. See the [TLS adapter contract](../tls-adapters.md).
+
 - No proprietary RPC framing: `WireBinding` restricts bindings to gRPC/HTTP2, Connect/HTTP, or JSON-RPC 2.0 via `RpcTransportRef`.
 - `Stream` delegates bounded backpressure and cancellation directly to `flow.Channel`.

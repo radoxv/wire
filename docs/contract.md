@@ -9,9 +9,9 @@ contracts.
 
 Each of the 16 modules has a dedicated contract bound via `bind.code`, with
 `scope.indirect = "none"` and high-signal positive, negative, boundary,
-protocol-law, security-boundary, and error-atomicity cases (160 cases total:
-17 in `wire-messaging.toml`, 17 in `wire-mqtt.toml`, and 9 in each of the other
-14 contracts):
+protocol-law, security-boundary, and error-atomicity cases. The 169 cases
+include nine proposed TLS cases across `wire-core.toml`, `wire-http.toml`,
+`wire-rpc.toml`, `wire-mqtt.toml`, and `wire-coap.toml`, pending owner approval:
 
 - `wire-core.toml` (`wire.v`)
 - `wire-http.toml` (`http/*.v`)
@@ -37,5 +37,7 @@ protocol-law, security-boundary, and error-atomicity cases (160 cases total:
   diagnostic text.
 - Owner review and explicit `drift approve` are mandatory before release;
   agents never self-approve contracts.
+- The terminal TLS case in `wire-core.toml` covers initial connect. Reconnect
+  error propagation is covered separately by a native unit test.
 - `verified` establishes scoped contract conformance; `killed` measures
   sensitivity to contract mutants, not implementation mutation coverage.

@@ -157,7 +157,7 @@ syntax.
 
 ## Documentation
 
-- [Architecture & Import DAG](docs/architecture.md) · [API Design](docs/api-design.md) · [Ownership & Lifetime (`-gc none`)](docs/ownership-lifetime.md)
+- [Architecture & Import DAG](docs/architecture.md) · [API Design](docs/api-design.md) · [Ownership & Lifetime (`-gc none`)](docs/ownership-lifetime.md) · [TLS Adapter Contract](docs/tls-adapters.md)
 - [Mathematical Laws](docs/laws.md) · [Behaviour Contracts (DRIFT)](docs/contract.md) · [Testing](docs/testing.md)
 - [Governance](docs/governance.md) · [Evidence](docs/evidence.md) · [Release Checklist](docs/release.md) · [Changelog](CHANGELOG.md)
 
@@ -165,8 +165,8 @@ syntax.
 
 Pins live in [`.v-version`](.v-version), [`tools/v-commit`](tools/v-commit),
 [`vlint.toml`](vlint.toml), [`tools/drift/cli-version`](tools/drift/cli-version),
-and [`.github/workflows/ci.yml`](.github/workflows/ci.yml) (16 contracts / 160
-cases, all owner-approved).
+and [`.github/workflows/ci.yml`](.github/workflows/ci.yml) (16 contracts / 169
+cases, including the TLS amendments pending owner approval).
 
 ```sh
 V_C_ERROR_BUG_REPORT_DISABLED=1 make check     # local verification gate (excludes TSan)

@@ -18,6 +18,7 @@ mut:
 	last_rem_ns u64
 	reply_bytes []u8
 	fail_call   bool
+	call_error  int
 }
 
 fn mock_rpc_call(self voidptr, mut ctx bctx.Context, ep &wire.Endpoint, tls &wire.TlsPolicy, spec &MethodSpec, req &CallRequest, rem_ns u64) !CallReply {
@@ -31,6 +32,9 @@ fn mock_rpc_call(self voidptr, mut ctx bctx.Context, ep &wire.Endpoint, tls &wir
 	st.last_rem_ns = rem_ns
 	if st.fail_call {
 		return errors.new_literal(err_provider_failed, .unavailable, 'mock transport error')
+	}
+	if st.call_error != 0 {
+		return errors.new_literal(st.call_error, .conflict, 'mock terminal TLS failure')
 	}
 	return new_call_reply(.ok, st.reply_bytes, 'ok')
 }
@@ -238,6 +242,68 @@ fn test_method_spec_request_reply_lifecycle() ! {
 	assert rep.is_ok()
 	rep.destroy()
 	rep.destroy()
+}
+
+fn test_rpc_call_preserves_terminal_tls_errors() ! {
+	mut mc := make_test_clock()!
+	defer {
+		mc.destroy()
+	}
+	schemes := ['https']
+	defer {
+		unsafe { (&array(&schemes)).free() }
+	}
+	mut ep := wire.parse_endpoint('https://rpc.acme.test/v1', schemes, 256)!
+	defer {
+		ep.destroy()
+	}
+	mut st := MockRpcTransport{}
+	mut client := new_client(ClientConfig{
+		binding:         .grpc_http2
+		endpoint:        ep
+		tls:             strict_tls()
+		http_limits:     default_http_limits()
+		deadline_policy: .allow_unbounded
+		clock:           observe.manual_clock_ref(mc)!
+	}, RpcTransportRef{
+		self:         &st
+		call_fn:      mock_rpc_call
+		binding:      .grpc_http2
+		supports_tls: true
+		name:         'mock-grpc'
+	})!
+	defer {
+		client.destroy()
+	}
+	v1 := schema.SchemaVersion{ major: 1 }
+	mut spec := new_method_spec('acme.v1.Echo', 'Ping', v1, true, false, 64, 64)!
+	defer {
+		spec.destroy()
+	}
+	mut req := new_call_request('acme.v1.Echo', 'Ping', v1, '', []u8{})!
+	defer {
+		req.destroy()
+	}
+	mut bg := bctx.background()
+	codes := [wire.err_peer_verification_failed, wire.err_trust_store_unavailable,
+		wire.err_tls_requirement_unsupported, wire.err_egress_denied]!
+	for i, code in codes {
+		st.call_error = code
+		if mut r := client.call(mut bg, &spec, &req) {
+			r.destroy()
+			assert false
+		} else {
+			if code == wire.err_egress_denied {
+				assert errors.code_of(err) == err_provider_failed
+				assert err.msg() == 'rpc transport call failed'
+			} else {
+				assert errors.code_of(err) == code
+				assert err.msg() == 'mock terminal TLS failure'
+			}
+			errors.destroy_error(err)
+		}
+		assert st.calls == i + 1
+	}
 }
 
 fn test_client_deadline_cancellation_and_call() ! {

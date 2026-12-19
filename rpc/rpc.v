@@ -427,13 +427,7 @@ pub fn new_client(cfg ClientConfig, transport RpcTransportRef) !Client {
 		cfg:         ClientConfig{
 			binding:         cfg.binding
 			endpoint:        ep
-			tls:             wire.TlsPolicy{
-				mode:                cfg.tls.mode
-				min_version:         cfg.tls.min_version
-				verify_hostname:     cfg.tls.verify_hostname
-				require_client_cert: cfg.tls.require_client_cert
-				trust_store_id:      clone_str(cfg.tls.trust_store_id)
-			}
+			tls:             cfg.tls.clone_owned()
 			http_limits:     cfg.http_limits
 			deadline_policy: cfg.deadline_policy
 			clock:           cfg.clock
@@ -469,6 +463,9 @@ pub fn (mut c Client) call(mut ctx bctx.Context, spec &MethodSpec, req &CallRequ
 	req.validate(spec)!
 	mut reply := c.transport.call_fn(c.transport.self, mut ctx, &c.cfg.endpoint, &c.cfg.tls,
 		spec, req, rem_ns) or {
+		if wire.is_terminal_tls_error(errors.code_of(err)) {
+			return err
+		}
 		errors.destroy_error(err)
 		return errors.new_literal(err_provider_failed, .unavailable, 'rpc transport call failed')
 	}
@@ -490,7 +487,7 @@ pub fn (mut c Client) destroy() {
 	}
 	c.initialized = false
 	c.cfg.endpoint.destroy()
-	free_str_only(c.cfg.tls.trust_store_id)
+	c.cfg.tls.destroy()
 	free_str_only(c.transport.name)
 	c = Client{}
 }

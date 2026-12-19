@@ -16,6 +16,8 @@ mut:
 	calls         int
 	status_seq    []u16
 	redirect_locs []string
+	error_on_call int
+	error_code    int
 }
 
 fn drift_http_round_trip(self voidptr, mut ctx bctx.Context, req &http.Request, tls &wire.TlsPolicy, limits http.HttpLimits) !http.Response {
@@ -25,6 +27,9 @@ fn drift_http_round_trip(self voidptr, mut ctx bctx.Context, req &http.Request, 
 	mut st := unsafe { &DriftHttpMock(self) }
 	idx := st.calls
 	st.calls++
+	if st.calls == st.error_on_call {
+		return errors.new_literal(st.error_code, .unavailable, 'mock tls error')
+	}
 	status := if idx < st.status_seq.len { st.status_seq[idx] } else { u16(200) }
 	if idx < st.redirect_locs.len && st.redirect_locs[idx] != '' {
 		mut hdrs := []http.Header{cap: 1}
@@ -234,6 +239,82 @@ fn run_http_case(mut ctx drift_v.DriftContext, case_id string) ! {
 				category = errors.code_name(errors.category_of(err))
 				errors.destroy_error(err)
 			}
+		}
+		'http_get_terminal_tls', 'http_post_terminal_tls', 'http_disabled_retry_terminal_tls',
+		'http_redirect_terminal_tls' {
+			mut mc := clock.new_manual_clock(clock.from_v_time(time.unix(1700000000),
+				.manual)!, 1000)!
+			defer {
+				mc.destroy()
+			}
+			clk := observe.manual_clock_ref(mc)!
+			redirect := op == 'http_redirect_terminal_tls'
+			post := op == 'http_post_terminal_tls'
+			mut st := DriftHttpMock{
+				error_code:    int(ctx.when_int(case_id, 'int_input')!)
+				error_on_call: if redirect { 2 } else { 1 }
+				status_seq:    [u16(302)]
+				redirect_locs: ['https://api.acme.test/final']
+			}
+			defer {
+				unsafe {
+					st.status_seq.free()
+					(&array(&st.redirect_locs)).free()
+				}
+			}
+			retry_mode := if op == 'http_disabled_retry_terminal_tls' {
+				http.RetryMode.disabled
+			} else if post {
+				http.RetryMode.deduplicated_key
+			} else {
+				http.RetryMode.idempotent_only
+			}
+			mut cli := http.new_client(http.ClientConfig{
+				limits:          limits
+				tls:             tls
+				redirect_policy: .follow_same_origin
+				retry_mode:      retry_mode
+				retry_policy:    resilience.RetryPolicy{
+					max_attempts:  3
+					base_delay_ns: 100
+					max_delay_ns:  1000
+					backoff:       .exponential
+					jitter:        .none
+					idempotency:   if post { .deduplicated_key } else { .idempotent_only }
+					seed:          1
+					clock:         clk.mono_source()
+					poll_step:     time.millisecond
+				}
+				plaintext:       .forbid_plaintext
+				max_middlewares: 0
+				clock:           clk
+			}, http.HttpTransportRef{
+				self:          &st
+				round_trip_fn: drift_http_round_trip
+				supports_tls:  true
+				name:          'drift-http'
+			})!
+			defer {
+				cli.destroy()
+			}
+			mut root := bctx.background()
+			mut req := http.new_request(if post { .post } else { .get },
+				'https://api.acme.test/start', limits)!
+			defer {
+				req.destroy()
+			}
+			if post && ctx.when_int(case_id, 'int_arg')! == 1 {
+				req.with_header('Idempotency-Key', 'submission-1')!
+			}
+			if mut r := cli.send(mut root, &req) {
+				r.destroy()
+			} else {
+				ok = false
+				err_code = '${errors.code_of(err)}'
+				category = errors.code_name(errors.category_of(err))
+				errors.destroy_error(err)
+			}
+			int_out = i64(st.calls)
 		}
 		'http_post_retry_blocked' {
 			mut mc := clock.new_manual_clock(clock.from_v_time(time.unix(1700000000),
@@ -508,6 +589,11 @@ fn test_wire_http_contract() ! {
 		'response-streaming-body-enforces-max-bytes',
 		'server-dispatch-and-graceful-shutdown',
 		'canceled-context-skips-transport',
+		'get-does-not-retry-peer-verification-failure',
+		'post-without-key-preserves-terminal-tls-error',
+		'post-with-key-does-not-retry-terminal-tls-error',
+		'retry-disabled-still-preserves-terminal-tls-error',
+		'redirect-hop-does-not-retry-terminal-tls-error',
 	]
 	outcome := drift_v.run_drift_case(drift_v.RunOptions{
 		contract: 'wire-http'

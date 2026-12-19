@@ -47,6 +47,9 @@ TLS/identity-gated `Client` over `MqttProviderRef`.
 
 ## Invariants & Boundaries
 
+- Provider errors in the terminal TLS range of `wire` are preserved.
+  See the [TLS adapter contract](../tls-adapters.md).
+
 - Exact `PUBLISH` wire accounting uses checked `u64` arithmetic: `remaining = 2 + T + I + vbi(P) + P + D` (`I = 0` for QoS 0, `2` for QoS 1/2; `vbi(0) = 1`; `T = 0` on the wire only when `topic_alias > 0 && omit_topic_name == true`, while logical `msg.topic` remains non-empty and the 3-byte Topic Alias property is counted in `P`), and `total = 1 + vbi(remaining) + remaining <= 268_435_460`.
 - Outbound `Client.publish_checked` rejects non-empty `props.subscription_ids` per OASIS §3.3.2.3.8, enforces `max_inflight` across QoS 1/2 publishes until protocol completion (`PUBACK`/`PUBCOMP`) without holding `Client.mtx` across provider callbacks, enforces MQTT 5.0 §2.2.1 Packet Identifier presence/absence (reporting provider-contract violations via `130412` where transmission outcome is indeterminate), and preserves provider `130404`/`130406`/`130409`/`130410`/`130413`/`130408` errors (as do `Client.publish` and `Client.receive`). Legacy `Client.publish` shares `max_inflight` accounting over callback duration unless its `MqttPublishFn` also blocks until protocol completion.
 - Providers implementing `MqttReceiveFn` MUST call `validate_inbound_fixed_header` on the complete fixed header (2..5 bytes) before allocating the body buffer; `Client.receive` preserves `130404`/`130406` and runs a fail-closed lower-bound re-check on the returned `Message` (destroying it on rejection).

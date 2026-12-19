@@ -4,8 +4,10 @@ All notable changes to `radoxv/wire` are documented in this file.
 
 ## [Unreleased]
 
-
-
+- **TLS adapters (`wire`, `wire.http`, `wire.rpc`, `wire.mqtt`, `wire.coap`):**
+  preserve terminal peer verification, trust-store, and policy capability errors.
+  HTTP skips retries on these errors on every redirect hop. Centralize owned
+  `TlsPolicy` copies and document the fail-closed adapter contract.
 - **Tooling (`vlint.toml`):** enable `vlint 0.3.6` rules `mem-spawn-stack-addr-leak = "error"` (`vlang/v#35004`) and `mem-uninit-voidptr-hazard = "warn"` (76/76 rules).
 - **CI (`v_deps`):** sync pinned dependency refs to v0.2.2 (storage), v0.4.2 (bench), v0.4.0 (inspect).
 - Bump `tools/drift/cli-version` to `0.16.2` and enable `vlint 0.3.5` (74 rules: `build-prod-lto-perf`, `mem-unsafe-mut-alias-hazard`).

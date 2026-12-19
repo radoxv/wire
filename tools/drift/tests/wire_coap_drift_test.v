@@ -14,6 +14,7 @@ struct DriftCoapTransport {
 mut:
 	override_tok bool
 	resp_tok     []u8
+	error_code   int
 }
 
 fn drift_coap_exchange(self voidptr, mut ctx bctx.Context, ep &wire.Endpoint, tls &wire.TlsPolicy, req &coap.Request, limits coap.CoapLimits) !coap.Response {
@@ -22,6 +23,9 @@ fn drift_coap_exchange(self voidptr, mut ctx bctx.Context, ep &wire.Endpoint, tl
 	_ = tls
 	_ = limits
 	t := unsafe { &DriftCoapTransport(self) }
+	if t.error_code != 0 {
+		return errors.new_literal(t.error_code, .unsupported, 'mock dtls requirement failure')
+	}
 	tok := if t.override_tok { t.resp_tok } else { req.token }
 	pay := [u8(0x4f), 0x4b]
 	defer {
@@ -206,7 +210,7 @@ fn run_coap_case(mut ctx drift_v.DriftContext, case_id string) ! {
 				errors.destroy_error(err)
 			}
 		}
-		'coap_token_mismatch' {
+		'coap_token_mismatch', 'coap_terminal_dtls' {
 			mut mc := clock.new_manual_clock(clock.from_v_time(time.unix(1700000000),
 				.manual)!, 1000)!
 			defer {
@@ -228,6 +232,9 @@ fn run_coap_case(mut ctx drift_v.DriftContext, case_id string) ! {
 			mut tr := DriftCoapTransport{
 				override_tok: true
 				resp_tok:     bad_tok
+			}
+			if op == 'coap_terminal_dtls' {
+				tr.error_code = int(ctx.when_int(case_id, 'int_input')!)
 			}
 			mut client := coap.new_client(coap.ClientConfig{
 				endpoint:           ep
@@ -258,7 +265,8 @@ fn run_coap_case(mut ctx drift_v.DriftContext, case_id string) ! {
 			defer {
 				unsafe { req_tok.free() }
 			}
-			if _ := client.get(mut bctx_val, '/t', req_tok) {
+			if mut response := client.get(mut bctx_val, '/t', req_tok) {
+				response.destroy()
 				ok = true
 			} else {
 				ok = false
@@ -429,6 +437,7 @@ fn test_wire_coap_contract() ! {
 		'client-rejects-mismatched-response-token',
 		'observe-handle-rejects-stale-notification-atomic',
 		'observe-rfc7641-exact-128s-ordering-boundary',
+		'exchange-preserves-terminal-dtls-error',
 	]
 	outcome := drift_v.run_drift_case(drift_v.RunOptions{
 		contract: 'wire-coap'

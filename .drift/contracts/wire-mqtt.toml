@@ -179,6 +179,16 @@ then.category = "invalid_input"
 then.int_output = 0
 then.int_secondary = 130413
 
+[cases.connect-preserves-terminal-tls-error]
+at = ["unit"]
+writes = []
+when.operation = "mqtt_connect_terminal_tls"
+when.int_input = 130016
+then.ok = false
+then.error_code = "130016"
+then.category = "invalid_input"
+then.int_output = 1
+
 [approval]
 behavior_ref = "dr2b:c3950cbd061d"
 assurance_ref = "dr2a:94ce03370a12"

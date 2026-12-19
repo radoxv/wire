@@ -94,6 +94,16 @@ then.error_code = "130207"
 then.category = "canceled"
 then.int_output = 0
 
+[cases.call-preserves-terminal-tls-error]
+at = ["unit"]
+writes = []
+when.operation = "rpc_call_terminal_tls"
+when.int_input = 130015
+then.ok = false
+then.error_code = "130015"
+then.category = "conflict"
+then.int_output = 1
+
 [approval]
 behavior_ref = "dr2b:4195a43e3eb2"
 assurance_ref = "dr2a:7ef7c7cf5910"

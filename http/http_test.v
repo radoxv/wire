@@ -11,13 +11,15 @@ import wire
 
 struct MockHttpTransport {
 mut:
-	calls           int
-	fail_first_n    int
-	status_seq      []u16
-	redirect_locs   []string
-	last_has_auth   bool
-	last_has_cookie bool
-	last_uri        string
+	calls            int
+	fail_first_n     int
+	error_on_call    int
+	round_trip_error int
+	status_seq       []u16
+	redirect_locs    []string
+	last_has_auth    bool
+	last_has_cookie  bool
+	last_uri         string
 }
 
 fn mock_round_trip(self voidptr, mut ctx bctx.Context, req &Request, tls &wire.TlsPolicy, limits HttpLimits) !Response {
@@ -35,6 +37,9 @@ fn mock_round_trip(self voidptr, mut ctx bctx.Context, req &Request, tls &wire.T
 
 	if idx < st.fail_first_n {
 		return errors.new_literal(err_provider_failed, .unavailable, 'transient transport error')
+	}
+	if st.calls == st.error_on_call {
+		return errors.new_literal(st.round_trip_error, .unavailable, 'mock transport failure')
 	}
 	status := if idx < st.status_seq.len { st.status_seq[idx] } else { u16(200) }
 	if idx < st.redirect_locs.len && st.redirect_locs[idx] != '' {
@@ -272,6 +277,102 @@ fn test_http_response_streaming_cap_and_cancel() {
 	for b in dst2 {
 		assert b == u8(0x5a)
 	}
+}
+
+fn check_http_round_trip_error(mode RetryMode, method Method, key bool, redirect bool, provider_code int, expected int, expected_calls int) ! {
+	mut mc, clk := make_http_clock()!
+	defer {
+		mc.destroy()
+	}
+	limits := make_http_limits()
+	mut st := MockHttpTransport{
+		error_on_call:    if redirect { 2 } else { 1 }
+		round_trip_error: provider_code
+		status_seq:       if redirect { [u16(302)] } else { []u16{} }
+		redirect_locs:    if redirect { ['https://api.acme.test/final'] } else { []string{} }
+	}
+	defer {
+		unsafe {
+			st.status_seq.free()
+			(&array(&st.redirect_locs)).free()
+			st.last_uri.free()
+		}
+	}
+	base_retry := make_retry_policy(clk)
+	mut cli := new_client(ClientConfig{
+		limits:          limits
+		tls:             make_strict_tls()
+		redirect_policy: .follow_same_origin
+		retry_mode:      mode
+		retry_policy:    resilience.RetryPolicy{
+			...base_retry
+			idempotency: if mode == .deduplicated_key {
+				.deduplicated_key
+			} else {
+				.idempotent_only
+			}
+		}
+		plaintext:       .forbid_plaintext
+		clock:           clk
+	}, HttpTransportRef{
+		self:          &st
+		round_trip_fn: mock_round_trip
+		supports_tls:  true
+		name:          'mock-http'
+	})!
+	defer {
+		cli.destroy()
+	}
+	mut root := bctx.background()
+	mut req := new_request(method, 'https://api.acme.test/start', limits)!
+	defer {
+		req.destroy()
+	}
+	if key {
+		req.with_header('Idempotency-Key', 'submission-1')!
+	}
+	if mut r := cli.send(mut root, &req) {
+		status := r.status_code
+		r.destroy()
+		assert expected == 0
+		assert status == 200
+	} else {
+		assert expected != 0
+		assert errors.code_of(err) == expected
+		errors.destroy_error(err)
+	}
+	assert st.calls == expected_calls
+	assert st.last_uri == if redirect {
+		'https://api.acme.test/final'
+	} else {
+		'https://api.acme.test/start'
+	}
+}
+
+fn test_http_terminal_tls_errors_preempt_retry_and_idempotency_on_each_hop() ! {
+	source_codes := [wire.err_peer_verification_failed, wire.err_trust_store_unavailable,
+		wire.err_tls_requirement_unsupported]!
+	http_codes := [err_peer_verification_failed, err_trust_store_unavailable,
+		err_tls_requirement_unsupported]!
+	for i, expected in http_codes {
+		codes := [source_codes[i], expected]!
+		for code in codes {
+			check_http_round_trip_error(.idempotent_only, .get, false, false, code, expected, 1)!
+			check_http_round_trip_error(.idempotent_only, .post, false, false, code, expected, 1)!
+			check_http_round_trip_error(.deduplicated_key, .post, false, false, code, expected, 1)!
+			check_http_round_trip_error(.deduplicated_key, .post, true, false, code, expected, 1)!
+			check_http_round_trip_error(.disabled, .get, false, false, code, expected, 1)!
+			check_http_round_trip_error(.idempotent_only, .get, false, true, code, expected, 2)!
+		}
+	}
+}
+
+fn test_http_legacy_transport_error_still_obeys_retry_policy() ! {
+	check_http_round_trip_error(.idempotent_only, .get, false, false, err_provider_failed, 0, 2)!
+	check_http_round_trip_error(.deduplicated_key, .post, false, false, err_provider_failed,
+		err_non_idempotent_retry, 1)!
+	check_http_round_trip_error(.disabled, .get, false, false, err_provider_failed,
+		err_provider_failed, 1)!
 }
 
 fn test_http_client_redirects_retries_and_tls() {

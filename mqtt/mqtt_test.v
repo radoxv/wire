@@ -15,6 +15,7 @@ import wire.messaging
 struct MockMqttProvider {
 mut:
 	connect_calls     int
+	connect_error     int
 	subscribe_calls   int
 	unsubscribe_calls int
 	publish_calls     int
@@ -29,6 +30,9 @@ fn mock_connect(self voidptr, mut ctx bctx.Context, cfg &ClientConfig, id &ident
 	_ = id
 	mut st := unsafe { &MockMqttProvider(self) }
 	st.connect_calls++
+	if st.connect_error != 0 {
+		return errors.new_literal(st.connect_error, .conflict, 'mock terminal TLS failure')
+	}
 }
 
 fn mock_subscribe(self voidptr, mut ctx bctx.Context, filter string, qos Qos) !Qos {
@@ -287,6 +291,82 @@ fn destroy_mqtt_sub(s_in Subscription) {
 fn destroy_mqtt_msg(m_in Message) {
 	mut m := m_in
 	m.destroy()
+}
+
+fn test_mqtt_connect_preserves_terminal_tls_errors_without_connecting() ! {
+	mut mc := make_test_clock()!
+	defer {
+		mc.destroy()
+	}
+	clk := observe.manual_clock_ref(mc)!
+	schemes := ['mqtts']
+	defer {
+		unsafe { (&array(&schemes)).free() }
+	}
+	mut ep := wire.parse_endpoint('mqtts://broker.acme.test/v1', schemes, 256)!
+	defer {
+		ep.destroy()
+	}
+	mut st := MockMqttProvider{}
+	mut client := new_client(ClientConfig{
+		client_id:       'c1'
+		endpoint:        ep
+		tls:             wire.TlsPolicy{
+			mode:            .verify_strict
+			min_version:     .tls_1_3
+			verify_hostname: true
+			trust_store_id:  'roots'
+		}
+		reconnect:       wire.ReconnectPolicy{ mode: .never }
+		keep_alive_mode: .seconds
+		keep_alive_sec:  30
+		clean_start:     true
+		limits:          MqttLimits{
+			max_remaining_bytes: 1024
+			max_topic_bytes:     128
+			max_inflight:        4
+			max_subscriptions:   1
+		}
+		plaintext:       .forbid_plaintext
+		clock:           clk
+	}, MqttProviderRef{
+		self:           &st
+		connect_fn:     mock_connect
+		subscribe_fn:   mock_subscribe
+		unsubscribe_fn: mock_unsubscribe
+		publish_fn:     mock_publish
+		receive_fn:     mock_receive
+		disconnect_fn:  mock_disconnect
+		supports_tls:   true
+		name:           'mock-mqtt'
+	})!
+	defer {
+		client.destroy()
+	}
+	mut id := make_test_identity(clk)!
+	defer {
+		id.destroy()
+	}
+	mut bg := bctx.background()
+	codes := [wire.err_peer_verification_failed, wire.err_trust_store_unavailable,
+		wire.err_tls_requirement_unsupported, wire.err_egress_denied]!
+	for i, code in codes {
+		st.connect_error = code
+		if _ := client.connect(mut bg, &id) {
+			assert false
+		} else {
+			if code == wire.err_egress_denied {
+				assert errors.code_of(err) == err_provider_failed
+				assert err.msg() == 'mqtt provider connect failed'
+			} else {
+				assert errors.code_of(err) == code
+				assert err.msg() == 'mock terminal TLS failure'
+			}
+			errors.destroy_error(err)
+		}
+		assert st.connect_calls == i + 1
+		assert !client.is_connected()
+	}
 }
 
 fn test_mqtt_client_security_and_session() ! {

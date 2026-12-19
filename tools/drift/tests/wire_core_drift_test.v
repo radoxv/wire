@@ -12,8 +12,9 @@ import x.json2
 
 struct DriftMockTransport {
 mut:
-	calls       int
-	closed_call bool
+	calls         int
+	closed_call   bool
+	connect_error int
 }
 
 fn drift_connect(self voidptr, mut ctx bctx.Context, ep &wire.Endpoint, tls &wire.TlsPolicy) ! {
@@ -22,6 +23,9 @@ fn drift_connect(self voidptr, mut ctx bctx.Context, ep &wire.Endpoint, tls &wir
 	_ = tls
 	mut st := unsafe { &DriftMockTransport(self) }
 	st.calls++
+	if st.connect_error != 0 {
+		return errors.new_literal(st.connect_error, .invalid_input, 'mock trust store failure')
+	}
 }
 
 fn drift_send(self voidptr, mut ctx bctx.Context, frame &wire.Frame) !int {
@@ -299,7 +303,7 @@ fn run_core_case(mut ctx drift_v.DriftContext, case_id string) ! {
 			conn.close()!
 			status = if conn.state() == .closed { 'closed' } else { 'other' }
 		}
-		'core_reconnect_never_and_tls_predicate' {
+		'core_reconnect_never_and_tls_predicate', 'core_connect_terminal_tls' {
 			mut mc := clock.new_manual_clock(clock.from_v_time(time.unix(1700000000),
 				.manual)!, 1000)!
 			defer {
@@ -313,6 +317,10 @@ fn run_core_case(mut ctx drift_v.DriftContext, case_id string) ! {
 			}
 			mut root := bctx.background()
 			mut st := DriftMockTransport{}
+			terminal := op == 'core_connect_terminal_tls'
+			if terminal {
+				st.connect_error = int(ctx.when_int(case_id, 'int_input')!)
+			}
 			prov := wire.TransportProviderRef{
 				self:         &st
 				connect_fn:   drift_connect
@@ -339,18 +347,31 @@ fn run_core_case(mut ctx drift_v.DriftContext, case_id string) ! {
 					retry: resilience.RetryPolicy{}
 				}
 				clock:     clk
-			}, prov)!
-			defer {
-				conn.destroy()
-			}
-			bool_out = wire.has_builtin_tls_stack()
-			if _, _ := conn.next_reconnect_delay_ns(1, 1) {
-				ok = true
-			} else {
+			}, prov) or {
+				if !terminal {
+					return err
+				}
 				ok = false
 				err_code = '${errors.code_of(err)}'
 				category = errors.code_name(errors.category_of(err))
 				errors.destroy_error(err)
+				wire.Connection{}
+			}
+			defer {
+				conn.destroy()
+			}
+			if terminal {
+				int_out = i64(st.calls)
+			} else {
+				bool_out = wire.has_builtin_tls_stack()
+				if _, _ := conn.next_reconnect_delay_ns(1, 1) {
+					ok = true
+				} else {
+					ok = false
+					err_code = '${errors.code_of(err)}'
+					category = errors.code_name(errors.category_of(err))
+					errors.destroy_error(err)
+				}
 			}
 		}
 		else {
@@ -397,6 +418,7 @@ fn test_wire_core_contract() ! {
 		'secure-scheme-rejects-plaintext-tls-policy',
 		'connection-lifecycle-and-limits',
 		'reconnect-never-and-honest-tls-boundary',
+		'connect-preserves-terminal-tls-error',
 	]
 	outcome := drift_v.run_drift_case(drift_v.RunOptions{
 		contract: 'wire-core'

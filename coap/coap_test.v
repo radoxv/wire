@@ -602,6 +602,63 @@ fn mock_coap_unset_response(self voidptr, mut ctx bctx.Context, ep &wire.Endpoin
 	}
 }
 
+fn test_coap_exchange_preserves_terminal_dtls_errors() ! {
+	mut mc := clock.new_manual_clock(clock.from_v_time(time.unix(1700000000), .manual)!, 1000)!
+	defer {
+		mc.destroy()
+	}
+	schemes := ['coaps']
+	defer {
+		unsafe { (&array(&schemes)).free() }
+	}
+	mut ep := wire.parse_endpoint('coaps://sensor.local:5684/t', schemes, 256)!
+	defer {
+		ep.destroy()
+	}
+	mut mock := MockCoapTransport{}
+	mut client := new_client(ClientConfig{
+		endpoint:           ep
+		tls:                wire.TlsPolicy{
+			mode:            .verify_strict
+			min_version:     .tls_1_3
+			verify_hostname: true
+			trust_store_id:  'iot-ca'
+		}
+		security_policy:    .require_dtls
+		limits:             default_limits()
+		observe_max_age_ns: 10_000_000_000
+		clock:              observe.manual_clock_ref(mc)!
+	}, CoapTransportRef{
+		self:          &mock
+		exchange_fn:   mock_coap_exchange
+		supports_dtls: true
+		name:          'dtls-stack'
+	})!
+	defer {
+		client.destroy()
+	}
+	mut ctx := bctx.background()
+	codes := [wire.err_peer_verification_failed, wire.err_trust_store_unavailable,
+		wire.err_tls_requirement_unsupported, wire.err_egress_denied]!
+	for i, code in codes {
+		mock.fail_with = code
+		if mut response := client.get(mut ctx, '/t', []u8{}) {
+			response.destroy()
+			assert false
+		} else {
+			if code == wire.err_egress_denied {
+				assert errors.code_of(err) == err_provider_failed
+				assert err.msg() == 'coap transport failed'
+			} else {
+				assert errors.code_of(err) == code
+				assert err.msg() == 'mock transport failure'
+			}
+			errors.destroy_error(err)
+		}
+		assert mock.calls == i + 1
+	}
+}
+
 fn test_coap_client_rejects_unset_response_msg_type() ! {
 	mut mc := clock.new_manual_clock(clock.from_v_time(time.unix(1700000000), .manual)!, 1_000_000)!
 	defer {

@@ -62,6 +62,10 @@ and is designed and gated for **0 leaks** under Linux GCC ASan/LSan/UBSan
 | `wire.discovery` | `Service`, `DiscoveryResult`, `Resolver` |
 | `wire.timesync` | `TimeSample`, `Synchronizer` |
 
+`wire.TlsPolicy` borrows `trust_store_id` when built as a literal. Only
+`clone_owned()` results own the string and must be destroyed. Do not destroy
+a borrowed policy or multiple shallow copies of an owned policy.
+
 ### Pure Value Types (0 Heap Allocations)
 
 `wire.FrameLimits`, `wire.TlsPolicy` (borrows `trust_store_id`),
