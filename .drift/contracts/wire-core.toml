@@ -109,7 +109,7 @@ then.category = "invalid_input"
 then.int_output = 1
 
 [approval]
-behavior_ref = "dr2b:cdb5bb973e9f"
+behavior_ref = "dr2b:9a0a19867c7c"
 assurance_ref = "dr2a:b11ca88d2bd8"
 by = "Lukasz Radkiewicz"
-at = 2026-12-12T15:43:27Z
+at = 2026-12-19T17:00:39Z

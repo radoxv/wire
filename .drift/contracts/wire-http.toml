@@ -151,7 +151,7 @@ then.category = "conflict"
 then.int_output = 2
 
 [approval]
-behavior_ref = "dr2b:b9274cafa47a"
+behavior_ref = "dr2b:47f322338177"
 assurance_ref = "dr2a:9e26dfe4e42a"
 by = "Lukasz Radkiewicz"
-at = 2026-12-12T15:43:27Z
+at = 2026-12-19T17:00:39Z
