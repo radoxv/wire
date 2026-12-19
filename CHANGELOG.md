@@ -4,6 +4,8 @@ All notable changes to `radoxv/wire` are documented in this file.
 
 ## [Unreleased]
 
+## 0.3.2
+
 - **TLS adapters (`wire`, `wire.http`, `wire.rpc`, `wire.mqtt`, `wire.coap`):**
   preserve terminal peer verification, trust-store, and policy capability errors.
   HTTP skips retries on these errors on every redirect hop. Centralize owned
