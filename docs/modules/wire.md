@@ -33,6 +33,9 @@ builds a monolithic networking framework or reimplements TLS.
 | `err_provider_failed` | `130012` | `unavailable` | Underlying `TransportProviderRef` reported failure |
 | `err_reconnect_forbidden` | `130013` | `conflict` | Reconnect delay requested under `ReconnectMode.never` |
 | `err_egress_denied` | `130014` | `conflict` | `security.capabilities.NetworkEgressCapability` denied destination |
+| `err_peer_verification_failed` | `130015` | `conflict` | Adapter rejected the peer certificate or identity |
+| `err_trust_store_unavailable` | `130016` | `invalid_input` | Explicitly selected trust store cannot be resolved or loaded |
+| `err_tls_requirement_unsupported` | `130017` | `unsupported` | TLS backend cannot enforce a policy requirement |
 
 ## Public Types & Functions
 
@@ -49,3 +52,6 @@ builds a monolithic networking framework or reimplements TLS.
 - `parse_endpoint` rejects embedded `user:pass@` credentials, CR/LF/NUL/whitespace, and port `0`.
 - `encode_wire_frame_into` and `decode_wire_frame` enforce `FrameLimits` before allocating and delegate framing integrity to `codec`.
 - `has_builtin_tls_stack() == false`: TLS handshakes and certificate validation must be provided by an audited `TransportProviderRef`.
+- See the [TLS adapter contract](../tls-adapters.md) for trust-store resolution,
+  rotation, and terminal errors. `is_terminal_tls_error(code)` identifies
+  the provider codes that caller-managed reconnect loops must not retry.

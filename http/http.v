@@ -31,6 +31,9 @@ pub const err_route_conflict = 130115
 pub const err_buffer_too_small = 130116
 pub const err_out_of_bounds = 130117
 pub const err_provider_failed = 130118
+pub const err_peer_verification_failed = 130119
+pub const err_trust_store_unavailable = 130120
+pub const err_tls_requirement_unsupported = 130121
 
 // has_builtin_socket_server reports whether wire.http embeds its own socket server.
 // Always false: raw socket/TLS I/O is delegated to HttpTransportRef / vlib adapters.
@@ -876,6 +879,25 @@ fn is_retryable_status(status u16) bool {
 	return status in [u16(429), 502, 503, 504]
 }
 
+fn terminal_round_trip_error(code int) ?IError {
+	match code {
+		bctx.err_canceled { return errors.new_literal(err_canceled, .canceled, 'request canceled') }
+		bctx.err_deadline_exceeded {
+			return errors.new_literal(err_deadline_exceeded, .timeout, 'request deadline exceeded')
+		}
+		wire.err_peer_verification_failed, err_peer_verification_failed {
+			return errors.new_literal(err_peer_verification_failed, .conflict, 'tls peer verification failed')
+		}
+		wire.err_trust_store_unavailable, err_trust_store_unavailable {
+			return errors.new_literal(err_trust_store_unavailable, .invalid_input, 'tls trust store unavailable')
+		}
+		wire.err_tls_requirement_unsupported, err_tls_requirement_unsupported {
+			return errors.new_literal(err_tls_requirement_unsupported, .unsupported, 'tls requirement unsupported')
+		}
+		else { return none }
+	}
+}
+
 // new_client validates cfg and transport before constructing an HTTP Client.
 pub fn new_client(cfg ClientConfig, transport HttpTransportRef) !Client {
 	cfg.validate()!
@@ -888,13 +910,7 @@ pub fn new_client(cfg ClientConfig, transport HttpTransportRef) !Client {
 	return Client{
 		cfg:         ClientConfig{
 			limits:          cfg.limits
-			tls:             wire.TlsPolicy{
-				mode:                cfg.tls.mode
-				min_version:         cfg.tls.min_version
-				verify_hostname:     cfg.tls.verify_hostname
-				require_client_cert: cfg.tls.require_client_cert
-				trust_store_id:      clone_str(cfg.tls.trust_store_id)
-			}
+			tls:             cfg.tls.clone_owned()
 			redirect_policy: cfg.redirect_policy
 			retry_mode:      cfg.retry_mode
 			retry_policy:    cfg.retry_policy
@@ -1049,12 +1065,8 @@ pub fn (mut c Client) send(mut ctx bctx.Context, req &Request) !Response {
 		mut resp := Response{}
 		mut got_resp := false
 
-		mut tls_box := &wire.TlsPolicy{
-			mode:                cfg.tls.mode
-			min_version:         cfg.tls.min_version
-			verify_hostname:     cfg.tls.verify_hostname
-			require_client_cert: cfg.tls.require_client_cert
-			trust_store_id:      cfg.tls.trust_store_id
+		tls_box := &wire.TlsPolicy{
+			...cfg.tls
 		}
 		for attempt := 1; attempt <= max_attempts; attempt++ {
 			ctx.check() or {
@@ -1070,30 +1082,19 @@ pub fn (mut c Client) send(mut ctx bctx.Context, req &Request) !Response {
 			}
 			mut attempt_resp := transport.round_trip_fn(transport.self, mut ctx, work_req,
 				tls_box, cfg.limits) or {
-				code := errors.code_of(err)
+				if terminal := terminal_round_trip_error(errors.code_of(err)) {
+					errors.destroy_error(err)
+					unsafe {
+						free(tls_box)
+						(&array(&schemes)).free()
+					}
+					ep.destroy()
+					orig_scheme = free_str(orig_scheme)
+					orig_host = free_str(orig_host)
+					free_work_req(mut work_req)
+					return terminal
+				}
 				errors.destroy_error(err)
-				if code == bctx.err_canceled {
-					unsafe {
-						free(tls_box)
-						(&array(&schemes)).free()
-					}
-					ep.destroy()
-					orig_scheme = free_str(orig_scheme)
-					orig_host = free_str(orig_host)
-					free_work_req(mut work_req)
-					return errors.new_literal(err_canceled, .canceled, 'request canceled')
-				}
-				if code == bctx.err_deadline_exceeded {
-					unsafe {
-						free(tls_box)
-						(&array(&schemes)).free()
-					}
-					ep.destroy()
-					orig_scheme = free_str(orig_scheme)
-					orig_host = free_str(orig_host)
-					free_work_req(mut work_req)
-					return errors.new_literal(err_deadline_exceeded, .timeout, 'request deadline exceeded')
-				}
 				if cfg.retry_mode != .disabled && attempt < max_attempts {
 					if cfg.retry_mode == .idempotent_only && !work_req.method.is_idempotent() {
 						unsafe {
@@ -1358,7 +1359,7 @@ pub fn (mut c Client) destroy() {
 		return
 	}
 	c.initialized = false
-	free_str_only(c.cfg.tls.trust_store_id)
+	c.cfg.tls.destroy()
 	free_str_only(c.transport.name)
 	if c.middlewares.cap > 0 {
 		unsafe { c.middlewares.free() }

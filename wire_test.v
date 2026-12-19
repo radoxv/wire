@@ -16,6 +16,7 @@ mut:
 	recv_calls    int
 	close_calls   int
 	fail_connect  bool
+	connect_error int
 	fail_send     bool
 	fail_recv     bool
 	fail_close    bool
@@ -28,6 +29,9 @@ fn mock_connect(self voidptr, mut ctx bctx.Context, ep &Endpoint, tls &TlsPolicy
 	_ = tls
 	mut st := unsafe { &MockTransport(self) }
 	st.connect_calls++
+	if st.connect_error != 0 {
+		return errors.new_literal(st.connect_error, .conflict, 'mock terminal TLS failure')
+	}
 	if st.fail_connect {
 		return errors.new_literal(err_provider_failed, .unavailable, 'mock connect failed')
 	}
@@ -610,6 +614,99 @@ fn closing_mock_recv(self voidptr, mut ctx bctx.Context, limits FrameLimits) !Fr
 fn closing_mock_close(self voidptr) ! {
 	mut st := unsafe { &ClosingReconnectMock(self) }
 	st.close_calls++
+}
+
+fn test_wire_connect_and_reconnect_preserve_terminal_tls_errors() ! {
+	mut mc, clk := make_test_clock()!
+	defer {
+		mc.destroy()
+	}
+	schemes := ['https']
+	defer {
+		unsafe { (&array(&schemes)).free() }
+	}
+	mut ep := parse_endpoint('https://example.com/ws', schemes, 128)!
+	defer {
+		ep.destroy()
+	}
+	mut root := bctx.background()
+	mut mock := MockTransport{}
+	provider := TransportProviderRef{
+		self:         &mock
+		name:         'mock'
+		supports_tls: true
+		connect_fn:   mock_connect
+		send_fn:      mock_send
+		recv_fn:      mock_recv
+		close_fn:     mock_close
+	}
+	cfg := SessionConfig{
+		endpoint:  ep
+		tls:       make_strict_tls()
+		limits:    FrameLimits{
+			max_frame_bytes:  64
+			max_header_bytes: 16
+		}
+		reconnect: ReconnectPolicy{
+			mode:  .backoff
+			retry: resilience.RetryPolicy{
+				max_attempts:  3
+				base_delay_ns: 1000
+				max_delay_ns:  8000
+				backoff:       .exponential
+				jitter:        .none
+				idempotency:   .idempotent_only
+				seed:          7
+				clock:         clk.mono_source()
+				poll_step:     time.millisecond
+			}
+		}
+		clock:     clk
+	}
+	provider_codes := [err_peer_verification_failed, err_trust_store_unavailable,
+		err_tls_requirement_unsupported, err_egress_denied]!
+	for code in provider_codes {
+		mock.connect_error = code
+		mock.connect_calls = 0
+		if mut unexpected := connect(mut root, cfg, provider) {
+			unexpected.destroy()
+			assert false
+		} else {
+			if code == err_egress_denied {
+				assert errors.code_of(err) == err_provider_failed
+				assert err.msg() == 'transport provider connect failed'
+			} else {
+				assert errors.code_of(err) == code
+				assert err.msg() == 'mock terminal TLS failure'
+			}
+			errors.destroy_error(err)
+		}
+		assert mock.connect_calls == 1
+	}
+	mock.connect_error = 0
+	mut conn := connect(mut root, cfg, provider)!
+	defer {
+		conn.destroy()
+	}
+	conn.cur_state = .disconnected
+	for code in provider_codes {
+		mock.connect_calls = 0
+		mock.connect_error = code
+		if _ := conn.reconnect(mut root) {
+			assert false
+		} else {
+			if code == err_egress_denied {
+				assert errors.code_of(err) == err_provider_failed
+				assert err.msg() == 'transport provider reconnect failed'
+			} else {
+				assert errors.code_of(err) == code
+				assert err.msg() == 'mock terminal TLS failure'
+			}
+			errors.destroy_error(err)
+		}
+		assert mock.connect_calls == 1
+		assert conn.state() == .disconnected
+	}
 }
 
 fn test_wire_cloned_trust_store_id_and_reconnect_state_gating() {

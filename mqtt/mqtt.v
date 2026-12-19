@@ -115,6 +115,9 @@ fn map_ctx_err(err IError) IError {
 
 fn map_provider_err(err IError, fallback_msg string) IError {
 	code := errors.code_of(err)
+	if wire.is_terminal_tls_error(code) {
+		return err
+	}
 	errors.destroy_error(err)
 	return match code {
 		err_invalid_vbi {
@@ -587,13 +590,7 @@ pub fn new_client(cfg ClientConfig, provider MqttProviderRef) !Client {
 		cfg:           ClientConfig{
 			client_id:          clone_str(cfg.client_id)
 			endpoint:           ep
-			tls:                wire.TlsPolicy{
-				mode:                cfg.tls.mode
-				min_version:         cfg.tls.min_version
-				verify_hostname:     cfg.tls.verify_hostname
-				require_client_cert: cfg.tls.require_client_cert
-				trust_store_id:      clone_str(cfg.tls.trust_store_id)
-			}
+			tls:                cfg.tls.clone_owned()
 			reconnect:          cfg.reconnect
 			keep_alive_mode:    cfg.keep_alive_mode
 			keep_alive_sec:     cfg.keep_alive_sec
@@ -1076,7 +1073,7 @@ pub fn (mut c Client) destroy() {
 	c.initialized = false
 	c.cfg.endpoint.destroy()
 	free_str_only(c.cfg.client_id)
-	free_str_only(c.cfg.tls.trust_store_id)
+	c.cfg.tls.destroy()
 	free_str_only(c.provider.name)
 	if c.mtx != unsafe { nil } {
 		c.mtx.lock()

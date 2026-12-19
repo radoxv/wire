@@ -1,6 +1,6 @@
 drift = "0.3"
 id = "wire-core"
-intent = "Verify root module wire (net.protocols): strict endpoint URI parsing and formatting, error-atomic *_into, CRC32C wire frame round-trip and tamper rejection, strict TLS requirement on secure schemes, and bounded Connection session lifecycle."
+intent = "Verify root module wire (net.protocols): strict endpoint URI parsing and formatting, error-atomic *_into, CRC32C wire frame round-trip and tamper rejection, strict TLS on secure schemes, terminal TLS errors preserved on connect, and bounded Connection session lifecycle."
 
 [use]
 profile = "wire-api@1"
@@ -98,8 +98,18 @@ then.error_code = "130013"
 then.category = "conflict"
 then.bool_output = false
 
+[cases.connect-preserves-terminal-tls-error]
+at = ["unit"]
+writes = []
+when.operation = "core_connect_terminal_tls"
+when.int_input = 130016
+then.ok = false
+then.error_code = "130016"
+then.category = "invalid_input"
+then.int_output = 1
+
 [approval]
-behavior_ref = "dr2b:cdb5bb973e9f"
+behavior_ref = "dr2b:9a0a19867c7c"
 assurance_ref = "dr2a:b11ca88d2bd8"
 by = "Lukasz Radkiewicz"
-at = 2026-12-12T15:43:27Z
+at = 2026-12-19T17:00:39Z

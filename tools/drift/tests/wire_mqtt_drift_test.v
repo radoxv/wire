@@ -18,6 +18,7 @@ struct DriftMqttProvider {
 mut:
 	mtx            &sync.Mutex = unsafe { nil }
 	connect_calls  int
+	connect_error  int
 	sub_calls      int
 	checked_writes int
 	last_size      mqtt.PublishSize
@@ -35,6 +36,9 @@ fn drift_mqtt_connect(self voidptr, mut ctx bctx.Context, cfg &mqtt.ClientConfig
 	_ = id
 	mut st := unsafe { &DriftMqttProvider(self) }
 	st.connect_calls++
+	if st.connect_error != 0 {
+		return errors.new_literal(st.connect_error, .invalid_input, 'mock trust store failure')
+	}
 }
 
 fn drift_mqtt_subscribe(self voidptr, mut ctx bctx.Context, filter string, qos mqtt.Qos) !mqtt.Qos {
@@ -437,13 +441,17 @@ fn run_mqtt_case(mut ctx drift_v.DriftContext, case_id string) ! {
 				'other'
 			}
 		}
-		'mqtt_invalid_identity_rejected' {
+		'mqtt_invalid_identity_rejected', 'mqtt_connect_terminal_tls' {
 			mut ep := wire.parse_endpoint('mqtts://broker.acme.test:8883/v1', schemes,
 				256)!
 			defer {
 				ep.destroy()
 			}
 			mut prov_st := DriftMqttProvider{}
+			terminal := op == 'mqtt_connect_terminal_tls'
+			if terminal {
+				prov_st.connect_error = int(ctx.when_int(case_id, 'int_input')!)
+			}
 			prov := mqtt.MqttProviderRef{
 				self:           &prov_st
 				connect_fn:     drift_mqtt_connect
@@ -482,9 +490,12 @@ fn run_mqtt_case(mut ctx drift_v.DriftContext, case_id string) ! {
 			defer {
 				client.destroy()
 			}
-			empty_id := identity.Identity{}
+			mut id := if terminal { drift_mqtt_identity(clk)! } else { identity.Identity{} }
+			defer {
+				id.destroy()
+			}
 			mut bg := bctx.background()
-			if _ := client.connect(mut bg, &empty_id) {
+			if _ := client.connect(mut bg, &id) {
 				ok = true
 			} else {
 				ok = false
@@ -1040,6 +1051,7 @@ fn test_wire_mqtt_contract() ! {
 		'client-requires-valid-identity-and-bounds-subs',
 		'qos2-honest-exactly-once-predicate',
 		'client-rejects-uninitialized-identity-zero-connects',
+		'connect-preserves-terminal-tls-error',
 		'publish-checked-exact-fit-counts-full-wire-packet',
 		'publish-checked-rejects-oversized-header-plus-payload',
 		'publish-wire-size-topic-alias-and-vbi-boundary',

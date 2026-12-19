@@ -751,6 +751,9 @@ fn check_coap_ctx(ctx &bctx.Context) ! {
 
 fn map_coap_transport_err(err IError) IError {
 	code := errors.code_of(err)
+	if wire.is_terminal_tls_error(code) {
+		return err
+	}
 	errors.destroy_error(err)
 	if code == err_canceled || code == bctx.err_canceled {
 		return errors.new_literal(err_canceled, .canceled, 'coap operation canceled')
@@ -799,12 +802,6 @@ fn clone_str(s string) string {
 	return if s == '' { '' } else { s.clone() }
 }
 
-fn free_str_only(s string) {
-	if s != '' {
-		unsafe { s.free() }
-	}
-}
-
 // new_client validates cfg and transport (rejecting strict DTLS when !transport.supports_dtls).
 pub fn new_client(cfg ClientConfig, transport CoapTransportRef) !Client {
 	cfg.validate()!
@@ -819,13 +816,7 @@ pub fn new_client(cfg ClientConfig, transport CoapTransportRef) !Client {
 	return Client{
 		cfg:         ClientConfig{
 			endpoint:           ep
-			tls:                wire.TlsPolicy{
-				mode:                cfg.tls.mode
-				min_version:         cfg.tls.min_version
-				verify_hostname:     cfg.tls.verify_hostname
-				require_client_cert: cfg.tls.require_client_cert
-				trust_store_id:      clone_str(cfg.tls.trust_store_id)
-			}
+			tls:                cfg.tls.clone_owned()
 			security_policy:    cfg.security_policy
 			limits:             cfg.limits
 			observe_max_age_ns: cfg.observe_max_age_ns
@@ -1004,7 +995,7 @@ pub fn (mut c Client) destroy() {
 	}
 	c.initialized = false
 	c.cfg.endpoint.destroy()
-	free_str_only(c.cfg.tls.trust_store_id)
+	c.cfg.tls.destroy()
 	if c.mtx != unsafe { nil } {
 		c.mtx.destroy()
 		unsafe {

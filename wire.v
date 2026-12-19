@@ -30,6 +30,15 @@ pub const err_deadline_exceeded = 130011
 pub const err_provider_failed = 130012
 pub const err_reconnect_forbidden = 130013
 pub const err_egress_denied = 130014
+pub const err_peer_verification_failed = 130015
+pub const err_trust_store_unavailable = 130016
+pub const err_tls_requirement_unsupported = 130017
+
+// is_terminal_tls_error reports whether a wire provider error requires a policy or trust change before retry.
+pub fn is_terminal_tls_error(code int) bool {
+	return code == err_peer_verification_failed || code == err_trust_store_unavailable
+		|| code == err_tls_requirement_unsupported
+}
 
 // has_builtin_tls_stack reports whether wire implements a native TLS stack.
 // Always false: TLS verification is delegated to an audited TransportProviderRef.
@@ -98,6 +107,22 @@ pub:
 	verify_hostname     bool
 	require_client_cert bool
 	trust_store_id      string
+}
+
+// clone_owned copies the policy and owns its trust_store_id independently of p.
+// Call destroy() on the clone when it is no longer needed under -gc none.
+pub fn (p TlsPolicy) clone_owned() TlsPolicy {
+	return TlsPolicy{
+		...p
+		trust_store_id: clone_str(p.trust_store_id)
+	}
+}
+
+// destroy releases a clone_owned() result and resets it idempotently.
+// Do not call it on a policy with a borrowed trust_store_id.
+pub fn (mut p TlsPolicy) destroy() {
+	free_str_only(p.trust_store_id)
+	p = TlsPolicy{}
 }
 
 // validate verifies that TlsPolicy is explicitly configured without hidden defaults.
@@ -756,7 +781,7 @@ pub fn (c SessionConfig) validate() ! {
 }
 
 // Connection manages a bounded, mutex-synchronized framed protocol session over TransportProviderRef.
-// Deep-clones cfg.endpoint on construction; caller may destroy input Endpoint immediately.
+// Deep-clones cfg.endpoint and cfg.tls on construction.
 // Single owner; call destroy() idempotently under -gc none.
 pub struct Connection {
 mut:
@@ -794,24 +819,23 @@ pub fn connect(mut ctx bctx.Context, cfg SessionConfig, provider TransportProvid
 		transport:   ep_copy.transport
 		initialized: ep_copy.initialized
 	}
-	mut tls_box := &TlsPolicy{
-		mode:                cfg.tls.mode
-		min_version:         cfg.tls.min_version
-		verify_hostname:     cfg.tls.verify_hostname
-		require_client_cert: cfg.tls.require_client_cert
-		trust_store_id:      clone_str(cfg.tls.trust_store_id)
+	mut tls_copy := cfg.tls.clone_owned()
+	tls_box := &TlsPolicy{
+		...tls_copy
 	}
 	provider.connect_fn(provider.self, mut ctx, ep_box, tls_box) or {
-		free_str_only(tls_box.trust_store_id)
+		tls_copy.destroy()
 		unsafe {
 			free(ep_box)
 			free(tls_box)
 		}
 		ep_copy.destroy()
+		if is_terminal_tls_error(errors.code_of(err)) {
+			return err
+		}
 		errors.destroy_error(err)
 		return errors.new_literal(err_provider_failed, .unavailable, 'transport provider connect failed')
 	}
-	tls_copy := *tls_box
 	unsafe {
 		free(ep_box)
 		free(tls_box)
@@ -907,7 +931,8 @@ pub fn (mut c Connection) receive(mut ctx bctx.Context) !Frame {
 	return frame
 }
 
-// reconnect re-establishes a disconnected/failed session under ReconnectPolicy through provider.
+// reconnect makes one attempt to re-establish a disconnected session through the provider.
+// Stop caller-managed retry on terminal TLS errors.
 pub fn (mut c Connection) reconnect(mut ctx bctx.Context) ! {
 	if !c.initialized || c.mtx == unsafe { nil } {
 		return errors.new_literal(err_uninitialized, .invalid_input, 'uninitialized connection')
@@ -937,6 +962,9 @@ pub fn (mut c Connection) reconnect(mut ctx bctx.Context) ! {
 			c.cur_state = .disconnected
 		}
 		c.mtx.unlock()
+		if is_terminal_tls_error(errors.code_of(err)) {
+			return err
+		}
 		errors.destroy_error(err)
 		return errors.new_literal(err_provider_failed, .unavailable, 'transport provider reconnect failed')
 	}
@@ -1030,7 +1058,7 @@ pub fn (mut c Connection) destroy() {
 	}
 	c.initialized = false
 	c.cfg.endpoint.destroy()
-	free_str_only(c.cfg.tls.trust_store_id)
+	c.cfg.tls.destroy()
 	if c.mtx != unsafe { nil } {
 		c.mtx.destroy()
 		unsafe { free(c.mtx) }

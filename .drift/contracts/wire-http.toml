@@ -1,6 +1,6 @@
 drift = "0.3"
 id = "wire-http"
-intent = "Verify wire.http: RFC 9110/9112 header injection and smuggling rejection, bounded streaming body reads, HTTPS redirect downgrade prohibition, idempotency-guarded retries, and concurrency-bounded Server with graceful shutdown."
+intent = "Verify wire.http: RFC 9110/9112 header injection and smuggling rejection, bounded streaming body reads, HTTPS redirect downgrade prohibition, idempotency-guarded retries excluding terminal TLS errors on every hop, and concurrency-bounded Server with graceful shutdown."
 
 [use]
 profile = "wire-api@1"
@@ -98,8 +98,60 @@ then.error_code = "130110"
 then.category = "canceled"
 then.int_output = 0
 
+[cases.get-does-not-retry-peer-verification-failure]
+at = ["unit"]
+writes = []
+when.operation = "http_get_terminal_tls"
+when.int_input = 130015
+then.ok = false
+then.error_code = "130119"
+then.category = "conflict"
+then.int_output = 1
+
+[cases.post-without-key-preserves-terminal-tls-error]
+at = ["unit"]
+writes = []
+when.operation = "http_post_terminal_tls"
+when.int_input = 130120
+when.int_arg = 0
+then.ok = false
+then.error_code = "130120"
+then.category = "invalid_input"
+then.int_output = 1
+
+[cases.post-with-key-does-not-retry-terminal-tls-error]
+at = ["unit"]
+writes = []
+when.operation = "http_post_terminal_tls"
+when.int_input = 130017
+when.int_arg = 1
+then.ok = false
+then.error_code = "130121"
+then.category = "unsupported"
+then.int_output = 1
+
+[cases.retry-disabled-still-preserves-terminal-tls-error]
+at = ["unit"]
+writes = []
+when.operation = "http_disabled_retry_terminal_tls"
+when.int_input = 130016
+then.ok = false
+then.error_code = "130120"
+then.category = "invalid_input"
+then.int_output = 1
+
+[cases.redirect-hop-does-not-retry-terminal-tls-error]
+at = ["unit"]
+writes = []
+when.operation = "http_redirect_terminal_tls"
+when.int_input = 130119
+then.ok = false
+then.error_code = "130119"
+then.category = "conflict"
+then.int_output = 2
+
 [approval]
-behavior_ref = "dr2b:b9274cafa47a"
+behavior_ref = "dr2b:47f322338177"
 assurance_ref = "dr2a:9e26dfe4e42a"
 by = "Lukasz Radkiewicz"
-at = 2026-12-12T15:43:27Z
+at = 2026-12-19T17:00:39Z

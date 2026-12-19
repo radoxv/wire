@@ -35,6 +35,13 @@ and TLS I/O to `HttpTransportRef` (e.g. `net.http` / `veb` adapters).
 | `err_buffer_too_small` | `130116` | `invalid_input` | Caller `dst` buffer too small in `read_body_into` |
 | `err_out_of_bounds` | `130117` | `invalid_input` | Header index out of range in `header_at` |
 | `err_provider_failed` | `130118` | `unavailable` | Underlying `HttpTransportRef` or `BodyReaderRef` failed |
+| `err_peer_verification_failed` | `130119` | `conflict` | Adapter rejected the peer certificate or identity |
+| `err_trust_store_unavailable` | `130120` | `invalid_input` | Explicitly selected trust store cannot be resolved or loaded |
+| `err_tls_requirement_unsupported` | `130121` | `unsupported` | TLS backend cannot enforce a policy requirement |
+
+`Client.send` accepts the terminal error codes from either `wire` or `wire.http`,
+returns the corresponding HTTP error, and never retries that hop. See the
+[TLS adapter contract](../tls-adapters.md).
 
 ## Public Types & Functions
 

@@ -42,6 +42,9 @@ transport to `CoapTransportRef`.
 
 ## Invariants & Boundaries
 
+- Exchange errors in the terminal TLS range of `wire` are preserved for DTLS.
+  See the [TLS adapter contract](../tls-adapters.md).
+
 - `decode_packet` validates TKL `<= 8`, option deltas/lengths, and `limits` prior to allocating payload or option arrays.
 - `is_newer_observe_seq` implements the exact RFC 7641 §3.4 24-bit modular comparison with monotonic `max_age_ns` freshness override.
 - Response token bytes must match the request token byte-for-byte.

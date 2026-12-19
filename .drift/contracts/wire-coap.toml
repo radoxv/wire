@@ -93,8 +93,17 @@ then.error_code = ""
 then.bool_output = false
 then.bool_secondary = true
 
+[cases.exchange-preserves-terminal-dtls-error]
+at = ["unit"]
+writes = []
+when.operation = "coap_terminal_dtls"
+when.int_input = 130017
+then.ok = false
+then.error_code = "130017"
+then.category = "unsupported"
+
 [approval]
-behavior_ref = "dr2b:722876a2ecb6"
+behavior_ref = "dr2b:59e381935ee8"
 assurance_ref = "dr2a:7d1127a869ce"
 by = "Lukasz Radkiewicz"
-at = 2026-12-12T15:43:27Z
+at = 2026-12-19T17:00:39Z
