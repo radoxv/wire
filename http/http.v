@@ -672,6 +672,7 @@ pub fn (mut r Response) read_body_into(mut ctx bctx.Context, mut dst []u8) !(int
 	effective_rem := if remaining_limit < remaining_cl { remaining_limit } else { remaining_cl }
 	probe_cap := if effective_rem == max_u64 { max_u64 } else { effective_rem + 1 }
 	stage_len := if u64(dst.len) < probe_cap { dst.len } else { int(probe_cap) }
+	// vlint:allow(mem-into-direct-alloc): Preserve the variable-sized read/probe while keeping provider errors and length violations from changing dst.
 	mut scratch := []u8{len: stage_len}
 	defer {
 		if scratch.cap > 0 {

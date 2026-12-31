@@ -605,6 +605,7 @@ pub fn (mut a Adapter) read_characteristic_into(mut ctx bctx.Context, handle u64
 	if cap_limit <= 0 {
 		return errors.new_literal(err_limit_exceeded, .limit_exceeded, 'ble read limit is zero')
 	}
+	// vlint:allow(mem-into-direct-alloc): The provider needs the configured capacity (no fixed upper bound) and may write before failing or reporting a length larger than dst.
 	mut stage := []u8{len: cap_limit}
 	defer {
 		unsafe {

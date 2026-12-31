@@ -43,6 +43,7 @@ ALLOWED_RUNTIME_IMPORTS = {
         'base.context',
         'base.errors',
         'codec',
+        'kernels.bits',
         'observe',
         'security.capabilities',
         'sync',

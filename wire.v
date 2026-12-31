@@ -7,6 +7,7 @@ module wire
 import base.context as bctx
 import base.errors
 import codec
+import kernels.bits
 import observe
 import security.capabilities
 import sync
@@ -638,49 +639,49 @@ pub fn encode_wire_frame_into(frame Frame, mut dst []u8, checksum codec.Checksum
 	if checksum == .unset {
 		return errors.new_literal(err_invalid_config, .invalid_input, 'checksum policy must not be unset')
 	}
-	if u64(frame.payload.len) + 12 > limits.max_frame_bytes {
+	inner_size := u64(frame.payload.len) + 12
+	if inner_size > limits.max_frame_bytes || inner_size > u64(max_u32)
+		|| inner_size > u64(max_int - codec.frame_header_bytes - codec.frame_checksum_bytes) {
 		return errors.new_literal(err_limit_exceeded, .limit_exceeded, 'wire frame exceeds max_frame_bytes')
 	}
-	inner_len := 12 + frame.payload.len
-	trailer_len := if checksum == .crc32c { codec.frame_checksum_bytes } else { 0 }
-	total_len := codec.frame_header_bytes + inner_len + trailer_len
+	inner_len := int(inner_size)
+	has_crc := checksum == .crc32c
+	trailer_len := if has_crc { codec.frame_checksum_bytes } else { 0 }
+	inner_at := codec.frame_header_bytes
+	trailer_at := inner_at + inner_len
+	total_len := trailer_at + trailer_len
 	if dst.len < total_len {
 		return errors.new_literal(err_buffer_too_small, .invalid_input, 'destination buffer too small for wire frame')
 	}
-	mut inner := []u8{len: inner_len}
-	defer {
-		if inner.cap > 0 {
-			unsafe { inner.free() }
-		}
-	}
-	inner[0] = u8((frame.kind >> 8) & 0xff)
-	inner[1] = u8(frame.kind & 0xff)
-	inner[2] = u8((frame.flags >> 8) & 0xff)
-	inner[3] = u8(frame.flags & 0xff)
-	for i := 0; i < 8; i++ {
-		inner[4 + i] = u8((frame.sequence >> ((7 - i) * 8)) & 0xff)
-	}
+	// Move the payload before writing headers so a payload backed by dst is safe.
 	if frame.payload.len > 0 {
-		unsafe { vmemcpy(&inner[12], frame.payload.data, frame.payload.len) }
+		copy(mut dst[inner_at + 12..trailer_at], frame.payload)
 	}
-	codec_limits := codec.Limits{
-		max_frame_bytes:   limits.max_frame_bytes
-		max_nesting_depth: 1
-		max_elements:      1
-		max_string_bytes:  limits.max_frame_bytes
+	dst[inner_at] = u8(frame.kind >> 8)
+	dst[inner_at + 1] = u8(frame.kind & 0xff)
+	dst[inner_at + 2] = u8(frame.flags >> 8)
+	dst[inner_at + 3] = u8(frame.flags & 0xff)
+	for i := 0; i < 8; i++ {
+		dst[inner_at + 4 + i] = u8((frame.sequence >> ((7 - i) * 8)) & 0xff)
 	}
-	n := codec.encode_frame_into(mut dst, inner, checksum, codec_limits) or {
-		code := errors.code_of(err)
-		errors.destroy_error(err)
-		if code == codec.err_buffer_too_small {
-			return errors.new_literal(err_buffer_too_small, .invalid_input, 'destination buffer too small for wire frame')
+	// codec.encode_frame_into rejects overlap; write its v1 envelope in place.
+	for i := 0; i < codec.frame_magic.len; i++ {
+		dst[i] = codec.frame_magic[i]
+	}
+	dst[4] = 1
+	dst[5] = if has_crc { u8(1) } else { u8(0) }
+	dst[6] = 0
+	dst[7] = 0
+	for i := 0; i < 4; i++ {
+		dst[8 + i] = u8((u32(inner_len) >> (8 * i)) & 0xff)
+	}
+	if has_crc {
+		crc := bits.crc32c(dst[..trailer_at])
+		for i := 0; i < codec.frame_checksum_bytes; i++ {
+			dst[trailer_at + i] = u8((crc >> (8 * i)) & 0xff)
 		}
-		if code == codec.err_limit_exceeded {
-			return errors.new_literal(err_limit_exceeded, .limit_exceeded, 'wire frame exceeds max_frame_bytes')
-		}
-		return errors.new_literal(err_invalid_config, .invalid_input, 'wire frame encoding failed')
 	}
-	return n
+	return total_len
 }
 
 // decode_wire_frame verifies limits and checksum before allocating an owned Frame.
