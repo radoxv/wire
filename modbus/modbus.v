@@ -195,7 +195,7 @@ pub fn decode_tcp_mbap(src []u8) !(u16, u8, []u8) {
 // encode_read_registers_pdu_into encodes a 5-byte Read Holding/Input Registers PDU into dst.
 // Rejects quantity outside 1..125 or non-read-register FunctionCodes atomically.
 pub fn encode_read_registers_pdu_into(fc FunctionCode, start_addr u16, quantity u16, mut dst []u8) !int {
-	if fc !in [.read_holding_registers, .read_input_registers] {
+	if fc != .read_holding_registers && fc != .read_input_registers {
 		return errors.new_literal(err_invalid_config, .invalid_input, 'invalid read registers function code')
 	}
 	if quantity < 1 || quantity > max_read_registers || u32(start_addr) + u32(quantity) > u32(65536) {

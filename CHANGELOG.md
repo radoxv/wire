@@ -4,6 +4,7 @@ All notable changes to `radoxv/wire` are documented in this file.
 
 ## [Unreleased]
 
+- Encode wire envelopes directly into caller buffers, preserve atomic provider reads, and update vlint, DRIFT, and shared workflows.
 ## 0.3.2
 
 - **TLS adapters (`wire`, `wire.http`, `wire.rpc`, `wire.mqtt`, `wire.coap`):**

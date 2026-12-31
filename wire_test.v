@@ -3,6 +3,7 @@ module wire
 import base.clock
 import base.context as bctx
 import base.errors
+import codec
 import observe
 import security.capabilities
 import sync
@@ -305,6 +306,44 @@ fn test_wire_frame_encode_decode_and_tamper() {
 	} else {
 		assert errors.code_of(err) == err_corrupt_frame
 		errors.destroy_error(err)
+	}
+}
+
+fn test_wire_frame_encoding_matches_codec_with_overlapping_payload() ! {
+	limits := FrameLimits{
+		max_frame_bytes:  64
+		max_header_bytes: 16
+	}
+	codec_limits := codec.Limits{
+		max_frame_bytes:   64
+		max_nesting_depth: 1
+		max_elements:      1
+		max_string_bytes:  64
+	}
+	mut want := []u8{len: 64}
+	mut dst := []u8{len: 64}
+	inner := [u8(0x12), 0x34, 0x56, 0x78, 1, 2, 3, 4, 5, 6, 7, 8, 0xde, 0xad, 0xbe, 0xef]
+	defer {
+		unsafe {
+			want.free()
+			dst.free()
+			inner.free()
+		}
+	}
+	policies := [codec.ChecksumPolicy.crc32c, .none_checksum]!
+	for policy in policies {
+		// The source overlaps both the header and the new payload position.
+		copy(mut dst[22..26], inner[12..])
+		frame := Frame{
+			kind:     0x1234
+			flags:    0x5678
+			sequence: 0x0102030405060708
+			payload:  unsafe { dst[22..26] }
+		}
+		expected := codec.encode_frame_into(mut want, inner, policy, codec_limits)!
+		n := encode_wire_frame_into(frame, mut dst, policy, limits)!
+		assert n == expected
+		assert dst[..n] == want[..expected]
 	}
 }
 
