@@ -95,7 +95,7 @@ fn make_strict_tls() TlsPolicy {
 
 fn test_wire_honest_tls_and_zero_values() {
 	assert !has_builtin_tls_stack()
-	assert version == '0.3.2'
+	assert version == '0.3.3'
 
 	if _ := (TlsPolicy{}).validate() {
 		assert false

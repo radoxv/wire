@@ -14,7 +14,7 @@ import sync
 import tasks.resilience
 
 // Library semantic version aligned with v.mod.
-pub const version = '0.3.2'
+pub const version = '0.3.3'
 
 // Disjoint stable error codes for root module wire (130000..130099).
 pub const err_invalid_config = 130001

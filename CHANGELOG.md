@@ -4,6 +4,8 @@ All notable changes to `radoxv/wire` are documented in this file.
 
 ## [Unreleased]
 
+## 0.3.3
+
 - Encode wire envelopes directly into caller buffers, preserve atomic provider reads, and update vlint, DRIFT, and shared workflows.
 ## 0.3.2
 
